@@ -1,0 +1,7 @@
+warnings.c:4:57: warning: no member named nope
+warnings.c:5:23: warning: array size is negative
+warnings.c:7:5: warning: conflicting types for twice
+warnings.c:8:32: warning: lvalue required as increment or decrement operand
+warnings.c:10:43: warning: member access on incomplete type: field
+warnings.c:12:31: warning: too few arguments to function
+warnings.c:12:40: warning: too many arguments to function

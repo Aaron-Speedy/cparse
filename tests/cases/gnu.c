@@ -99,6 +99,11 @@ int alias_target(void) { return counter; }
 int alias_fn(void) __attribute__((weak, alias("alias_target")));
 extern int renamed(void) __asm__("real_name");
 int compound(void) { return ((struct pt){ .x = 1, .y = 2 }).y + (int[]){ 1, 2, 3 }[2]; }
+// libc builtins without their headers: pointer results, not int
+_Static_assert(sizeof(__builtin_strncat((char *)0, "", 0)) == sizeof(char *), "strncat");
+_Static_assert(sizeof(__builtin_strdup("")) == sizeof(char *), "strdup");
+_Static_assert(sizeof(__builtin_memchr("", 0, 0)) == sizeof(void *), "memchr");
+_Static_assert(sizeof(__builtin_strcspn("", "")) == sizeof(unsigned long), "strcspn");
 _Static_assert(sizeof(struct pk) == 13, "packed");
 _Static_assert(sizeof(qi) == 1 && sizeof(di) == 8, "mode");
 _Static_assert(__builtin_offsetof(struct al, x) == 16, "aligned member");
@@ -210,3 +215,29 @@ int en_d = _Generic(EN_D, int: 1, unsigned long: 2, long: 3, default: 9);
 __attribute__((ms_abi)) int abi_ms(int a) { return a; }
 int (__attribute__((ms_abi)) *abi_msp)(int) = abi_ms;
 int abi_call(void) { return abi_ms(1) + abi_msp(2); }
+
+/* a conditional with a void operand is void (C11 6.5.15p5) */
+int cv_fp = 1;
+int cv_sel = _Generic((__typeof(cv_fp ? 0L : (void)0) *)0, void *: 7, long *: 3, default: 5);
+void cv_use(void) { cv_fp ? (void)0 : (void)cv_fp; }
+
+/* ++ and -- on a compound literal (a postfix expression) */
+int cl_inc(void) { int a = ++(int){1}; int b = (int){5}--; return a + --(int){3} + b; }
+
+/* 128-bit constants beyond 64 bits are not folded wrongly */
+unsigned __int128 c128_shr = (unsigned __int128)-1 >> 1;
+unsigned __int128 c128_div = (unsigned __int128)-1 / 3;
+unsigned __int128 c128_rem = (unsigned __int128)-1 % 1000;
+__int128 c128_ovf = (__int128)(-9223372036854775807LL - 1) / -1;
+__int128 c128_neg = -(__int128)(-9223372036854775807LL - 1);
+__int128 c128_ok = (__int128)-7 / 2 + ((__int128)100 >> 3);
+// selection and iteration statements are blocks: the enum ends with them
+enum { scope_in = 0 };
+int scopes(int x)
+{
+    if (sizeof(enum { scope_in = 1 })) x++;
+    _Static_assert(scope_in == 0, "if scope");
+    while (x < sizeof(enum { scope_in = 2 })) x++;
+    _Static_assert(scope_in == 0, "while scope");
+    return x;
+}

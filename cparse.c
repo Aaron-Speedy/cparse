@@ -852,6 +852,134 @@ static int roundtrip(cp_arena *a, cp_unit *u, Str name, cp_config *cfg, int verb
 #include <unistd.h>
 __AFL_FUZZ_INIT();
 
+// Language extensions, on for every other input: one of each kind and
+// each hook, including one that defines more extensions.
+static void fzwhen(cp_xparser *x, cp_node *self, void *ctx)
+{
+    (void)ctx;
+    while (cp_xaccept(x, "or")) cp_xmatch(x, self, "($expr) $stmt");
+    if (cp_xpeek(x, "otherwise")) cp_xmatch(x, self, "otherwise $stmt");
+}
+
+static void fzrewrite(cp_rewriter *rw, cp_node *self, void *ctx)
+{
+    (void)ctx;
+    for (int i = 1; i <= cp_nargs(self); i++) cp_arg(self, i);
+    cp_insertbefore(rw, self, "/*%N %T*/", cp_arg(self, 1), self->ty);
+    cp_insertafter(rw, self, "$#");
+    cp_str t = cp_rwtext(rw, self);
+    t = cp_rwsubst(rw, t, S("x"), S("y"));
+    cp_replace(rw, self, "{%S $1 $t1 ${2}}", t);
+    cp_node *b = cp_ancestor(self, CP_S_COMPOUND);
+    if (b) cp_insertend(rw, b, "%L;", self);
+    if (b) cp_insertstart(rw, b, ";");
+    (void)cp_toplevel(self);
+    cp_replacerange(rw, self->tok, self->tok + 1, "%D", self->ty, S("(*x)"));
+    if (self->ival % 3 == 0) cp_rwprepend(rw, "/*$#*/");
+    if (self->ival % 3 == 1) cp_rwappend(rw, "/*%N*/", cp_arg(self, 1));
+    cp_rwerror(rw, cp_arg(self, 2), "fuzz %d", (int)self->ival);
+}
+
+static void fzfinish(cp_rewriter *rw, void *ctx)
+{
+    (void)ctx;
+    cp_rwappend(rw, "\n/* done */\n");
+    (void)cp_rwalloc(rw, 100);
+}
+
+static void fzyield(cp_xparser *x, cp_node *self, void *ctx)
+{
+    (void)ctx;
+    if (!cp_xpeek(x, ";")) cp_xmatch(x, self, "$expr");
+    cp_xmatch(x, self, ";");
+}
+
+static void fzptr(cp_xparser *x, cp_node *self, void *ctx)
+{
+    (void)ctx;
+    self->ty = cp_xpointer(x, cp_arg(self, 1) ? cp_arg(self, 1)->ty : cp_xtype(x, "int"));
+}
+
+static void fzgeneric(cp_xparser *x, cp_node *self, void *ctx)
+{
+    (void)ctx;
+    cp_node *d = cp_arg(self, 2);
+    if (!d || !d->list || !d->list->text.len) return;
+    cp_ext *e = cp_xalloc(x, sizeof(*e));
+    e->where = CP_X_EXPR;
+    e->syntax = cp_xfmt(x, "%S < $types >", d->list->text);
+    e->output = "$1";
+    cp_xdefine(x, e);
+    cp_xdeclare(x, S("generics"), cp_xtype(x, "unsigned long"), CP_SYM_ENUMCONST);
+}
+
+// Every node: graphs and dataflow for functions, annotations, a rewrite
+// of some operators.
+static void fzinit(void *ctx, cp_block *b, void *st) { (void)ctx; *(unsigned *)st = b->id == 0; }
+static void fzmerge(void *ctx, void *into, void const *from)
+{
+    (void)ctx;
+    *(unsigned *)into |= *(unsigned const *)from;
+}
+static void fztransfer(void *ctx, cp_block *b, void *st)
+{
+    (void)ctx;
+    for (int i = 0; i < b->nsteps; i++) *(unsigned *)st |= 1u << (b->steps[i].kind & 7);
+}
+static void fzedge(void *ctx, cp_block *from, int32_t succ, void *st)
+{
+    (void)ctx;
+    if (from->cond && succ) *(unsigned *)st |= 256;
+}
+static int32_t fzvisit(void *ctx, cp_node *n, cp_node *parent)
+{
+    (void)parent;
+    cp_rewriter *rw = ctx;
+    if (cp_annotation(n, "own") || cp_findattr(cp_rwunit(rw), n->attrs, "unused")) (void)cp_rwunit(rw);
+    return 1;
+}
+static void fznode(cp_rewriter *rw, cp_node *n, void *ctx)
+{
+    (void)ctx;
+    if (n->kind == CP_D_FUNC && n->a) {
+        cp_walkall(n, fzvisit, rw);
+        cp_cfg *g = cp_buildcfg(cp_rwarena(rw), n);
+        if (g) cp_dataflow(cp_rwarena(rw), g, n->tok & 1, sizeof(unsigned), 0, fzinit, fzmerge,
+                           fztransfer, fzedge);
+    } else if (n->kind == CP_E_BINARY && n->op == CP_PERCENT && n->a && n->b) {
+        cp_replace(rw, n, "mod(%N, %N)", n->a, n->b);
+        if (n->tok % 5 == 0) cp_rwwarn(rw, n, "%T", n->ty);
+    }
+}
+
+static cp_ext fzexts[] = {
+    {CP_X_STMT, "match ($expr) { $[ case $expr : $stmt $]* $[ default : $stmt $]? }", 0, 0, fzrewrite, 0, 0, 0},
+    {CP_X_STMT, "pick $[ ($expr) $| [ $exprs ] $]+ $stmt", "$3", 0, 0, 0, 0, 0},
+    {CP_X_EXPR, "$expr |> $expr", "$2($1)", 0, 0, 0, 0, 0},
+    {CP_X_EXPR, "$expr !", "($1)", 0, 0, 0, 0, 0},
+    {CP_X_EXPR, "cube($expr)", "square($1)*($1)", 0, 0, 0, 0, 0},
+    {CP_X_EXPR, "square($expr)", "($1*$1)", 0, 0, 0, 0, 0},
+    {CP_X_ANNOT, "own", 0, 0, 0, 0, 0, 0},
+    {CP_X_ANNOT, "lifetime($name)", 0, 0, 0, 0, 0, 0},
+    {CP_X_DECL, "@ test $decl", "$1", 0, 0, 0, 0, 0},
+    {CP_X_NODE, 0, 0, 0, fznode, 0, 0, 0},
+    {CP_X_EXPR, "area($exprs)", "area_($1)", 0, 0, 0, 0, CP_XF_OVERRIDE},
+    {CP_X_STMT, "unless ($expr) $stmt", "if (!($1)) $2", 0, 0, 0},
+    {CP_X_STMT, "foreach ($var in $expr) $stmt", "for (int i$#=0;;) { $1 = $2[i$#]; $3 }", 0, 0, 0},
+    {CP_X_STMT, "when ($expr) $stmt", 0, fzwhen, fzrewrite, 0},
+    {CP_X_EXPR, "countof($expr)", "sizeof $1", 0, 0, 0},
+    {CP_X_EXPR, "quote($tokens)", "\"$1\"", 0, fzrewrite, 0},
+    {CP_X_EXPR, "show($exprs, $types)", 0, 0, fzrewrite, 0},
+    {CP_X_TYPE, "ptr($type)", "$1 *", fzptr, 0, 0},
+    {CP_X_DECL, "generic($newtypes) $decl", 0, fzgeneric, 0, 0},
+    {CP_X_DECL, "names $names;", "enum { $1 };", 0, 0, 0},
+    {CP_X_STMT, "block $name $block", "$2", 0, 0, 0},
+    {CP_X_STMT, "break $name;", 0, 0, fzrewrite, 0, fzfinish},
+    {CP_X_STMT, "switch ($expr) $stmt", 0, 0, fzrewrite, 0, 0},
+    {CP_X_EXPR, "lambda $type ($params) $block", "($1)$2", 0, 0, 0},
+    {CP_X_STMT, "yield", 0, fzyield, fzrewrite, 0, fzfinish},
+};
+
 static Str fuzzread(void *ctx, Str path, cp_arena *a)
 {
     (void)a;
@@ -885,11 +1013,16 @@ int main(void)
         static const int32_t targets[] = {CP_TARGET_LP64, CP_TARGET_LLP64, CP_TARGET_ILP32};
         cfg.target = targets[len % 3];
         cfg.trigraphs = (len / 3) % 2;
+        if ((len / 6) % 2) {
+            cfg.exts = fzexts;
+            cfg.nexts = (int32_t)(sizeof(fzexts)/sizeof(*fzexts));
+        }
         cp_unit *u = cp_parse(&a, (Str){src, len}, S("fuzz.c"), &cfg);
         if (u && !u->oom) {
             cp_arena b = a;
             cp_dump(&b, u);
             cp_print_tokens(&b, u);
+            if (!u->nerrors) cp_transpile(&b, u);
             if (!u->nerrors) {
                 // the printer must produce a fixed point
                 Str p1 = cp_print(&a, u);
@@ -898,6 +1031,8 @@ int main(void)
                     c2.nopp = 1;
                     c2.target = cfg.target;
                     c2.predefs = cfg.predefs;
+                    c2.exts = cfg.exts;
+                    c2.nexts = cfg.nexts;
                     cp_unit *u2 = cp_parse(&a, p1, S("fuzz.c"), &c2);
                     if (u2 && !u2->oom) {
                         Str p2 = cp_print(&a, u2);

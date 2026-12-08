@@ -7,6 +7,7 @@
 #include "../cparse.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int failures;
@@ -160,6 +161,36 @@ int main(void)
     // diagnostics
     cp_error err = {0, 0, -1, 3, 7, CP_STR("x.c"), CP_STR("bad thing")};
     expectstr(cp_errorstr(&a, &err), "x.c:3:7: error: bad thing", "errorstr");
+
+    // a parameter's func is its own function, nested or old-style too
+    cp_unit *pu = cp_parse(&a, CP_STR("int outer(int x) { int add(int y) { return x + y; } return add(1); }\n"
+                                       "int kr(z) int z; { return z; }\n"), CP_STR("params.c"), 0);
+    expectnum(pu && !pu->nerrors, 1, "params parse");
+    int owners = 0;
+    for (cp_sym *s = pu ? pu->syms : 0; s; s = s->next) {
+        char *want = eq(s->name, "x") ? "outer" : eq(s->name, "y") ? "add" : eq(s->name, "z") ? "kr" : 0;
+        if (!want) continue;
+        expect(s->func && eq(s->func->name, want), "parameter func", s->func ? s->func->name : s->name);
+        owners++;
+    }
+    expectnum(owners, 3, "parameters found");
+
+    // floating literals are correctly rounded (as strtod): CPython's
+    // configure finds a double whose bytes spell "seesnoon"
+    static char *lits[] = {"90904234967036810337470478905505011476211692735615632014797120844053488865816695273723"
+                           "469097858056257517020191247487429516932130503560650002327564517570778480236724525140520"
+                           "121371739201496540132640109977779420565776568942592.0",
+                           "2.4703282292062328e-324", "1.7976931348623157e308", "3.14159265358979323846264338327950288",
+                           "9007199254740993.0", "1e23", "123456789012345678901234567890e-30"};
+    for (int i = 0; i < (int)(sizeof lits / sizeof *lits); i++) {
+        char src[512];
+        snprintf(src, sizeof src, "double d = %s;\n", lits[i]);
+        cp_unit *fu = cp_parse(&a, (cp_str){src, (ptrdiff_t)strlen(src)}, CP_STR("float.c"), 0);
+        cp_node *init = fu && fu->decls && fu->decls->list ? fu->decls->list->a : 0;
+        double want = strtod(lits[i], 0);
+        expect(init && init->isconst == 2 && !memcmp(&init->fval, &want, sizeof want), "float literal",
+               (cp_str){lits[i], (ptrdiff_t)strlen(lits[i])});
+    }
 
     if (!failures) puts("api: all checks passed");
     return failures != 0;

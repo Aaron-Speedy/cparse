@@ -14,3 +14,8 @@ int use(void) { char c = 'x'; fp = max; return register_like(1, &c) + max(2, 3) 
 /* K&R parameters are adjusted like prototype ones */
 int kr_decay(n, a, f) int n; int a[31][7]; int f(void);
 { return (int)sizeof(a) + n + f(); }
+
+/* before C23 its keywords are ordinary names (git has a struct thread_local) */
+struct thread_local { int alignas, static_assert; };
+int constexpr = 2;
+int typeof_unqual(struct thread_local *t) { return t->alignas + t->static_assert + constexpr; }
