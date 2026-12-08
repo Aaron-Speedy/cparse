@@ -192,6 +192,23 @@ int main(void)
                (cp_str){lits[i], (ptrdiff_t)strlen(lits[i])});
     }
 
+    // transparent_union, on a typedef (glibc's __SOCKADDR_ARG) or on the
+    // definition, marks the union type; a plain union is not marked
+    cp_unit *tu = cp_parse(&a, CP_STR("typedef union { int *a; long *b; } T __attribute__((transparent_union));\n"
+                                       "union __attribute__((transparent_union)) D { int *a; char *b; };\n"
+                                       "union P { int *a; char *b; };\n"
+                                       "T t; union D d; union P q;\n"), CP_STR("tu.c"), 0);
+    expectnum(tu && !tu->nerrors, 1, "transparent_union parse");
+    int marked = 0;
+    for (cp_sym *s = tu ? tu->syms : 0; s; s = s->next) {
+        cp_type *st = s->ty ? cp_strip(s->ty) : 0;
+        if (!st || s->kind != CP_SYM_VAR) continue;
+        int want = eq(s->name, "t") || eq(s->name, "d");
+        expect(((st->flags & CP_TF_TRANSPARENT) != 0) == want, "transparent_union mark", s->name);
+        marked++;
+    }
+    expectnum(marked, 3, "transparent_union variables");
+
     if (!failures) puts("api: all checks passed");
     return failures != 0;
 }

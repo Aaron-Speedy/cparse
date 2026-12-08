@@ -534,6 +534,10 @@ enum {  // type flags
                               //   sysv_abi, which GCC keeps in the type
     CP_TF_PENDING    = 1<<16, // stands for a type extension not translated
                               //   yet (see CP_IS_PENDING)
+    CP_TF_TRANSPARENT = 1<<17, // semantic union with GCC's transparent_union
+                              //   (on its definition or a typedef of it): a
+                              //   parameter of it takes a value of any
+                              //   member's type, passed as the first member
 };
 
 struct cp_type {
@@ -5302,6 +5306,11 @@ static void cp_scanabi(cp_parser *p, cp_type *syn, cp_attrinfo *ai)
 static cp_type *cp_applytypeattrs(cp_parser *p, cp_type *t, cp_attrinfo *ai)
 {
     if (!t) return t;
+    if (ai->transparent && t->kind == CP_T_UNION) {   // GCC changes the union type itself
+        t->flags |= CP_TF_TRANSPARENT;
+        if (t->sem) t->sem->flags |= CP_TF_TRANSPARENT;
+        if (t->unqual) t->unqual->flags |= CP_TF_TRANSPARENT;
+    }
     if (ai->noreturn && t->kind == CP_T_POINTER && t->base && t->base->kind == CP_T_FUNC &&
         !(t->base->flags & CP_TF_NORETURN)) {
         // GCC's "volatile function": a distinct type, which only
@@ -6665,6 +6674,7 @@ static void cp_layout(cp_parser *p, cp_type *obj, cp_attr *structattrs)
     i64 pack = p->pack;
     obj->flags &= ~(CP_TF_FLEX|CP_TF_PACKED);
     if (sa.packed) obj->flags |= CP_TF_PACKED;
+    if (sa.transparent && isunion) obj->flags |= CP_TF_TRANSPARENT;
     b32 ms = sa.ms > 0 || (sa.ms == 0 && p->target == CP_TARGET_LLP64);
     if (ms) {
         cp_layoutms(p, obj, &sa);
