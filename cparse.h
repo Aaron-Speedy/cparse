@@ -52,10 +52,17 @@
 //     type->align, member offsets and bit-field positions), enum values,
 //     and resolved goto targets. Semantic types (cp_type with sem set to
 //     itself) are canonical: typedefs and typeof are gone.
-//   * Diagnostics: errors stop at the external declaration level; a bad
-//     declaration becomes a CP_D_ERROR node and parsing continues.
+//   * Diagnostics: a declaration or block item that fails to parse
+//     becomes a CP_D_ERROR node and parsing continues after it.
 //     Semantic problems (undeclared names, unknown members, failed static
 //     assertions) are reported as warnings and never stop the parse.
+//
+// Language extensions: new statements, expressions, operators,
+// declarations, types and annotations, defined by a pattern and a
+// template or a function, are parsed with everything else and translated
+// back to plain C by cp_transpile. For analyses, each function has a
+// control flow graph and a dataflow solver. See "Extensions" and "Control
+// flow" below.
 //
 // Input may also be already preprocessed (cc -E output): line markers
 // are honored. When an identifier was never declared (for example because
@@ -71,9 +78,9 @@
 #ifndef CPARSE_H
 #define CPARSE_H
 
-#define CPARSE_VERSION "1.0.0"
+#define CPARSE_VERSION "1.1.0"
 #define CPARSE_VERSION_MAJOR 1
-#define CPARSE_VERSION_MINOR 0
+#define CPARSE_VERSION_MINOR 1
 #define CPARSE_VERSION_PATCH 0
 
 #include <stddef.h>
@@ -99,6 +106,7 @@ typedef struct cp_expansion cp_expansion;
 typedef struct cp_include cp_include;
 typedef struct cp_skip   cp_skip;
 typedef struct cp_comment cp_comment;
+typedef struct cp_ext    cp_ext;
 
 // Token kinds. Keywords are canonical: every spelling of a keyword maps to
 // one kind (const, __const, __const__ are all CP_K_CONST). The original
@@ -187,6 +195,7 @@ struct cp_expansion {
     cp_macro *macro;
     int32_t   file, line, col;  // invocation site
     int32_t   tok, endtok;      // output tokens [tok, endtok)
+    char     *at;               // where the invocation starts in the source
 };
 
 struct cp_file {
@@ -252,6 +261,8 @@ enum {
     CP_E_DFIELD,     // designator .text (or GNU "text:")
     CP_E_DINDEX,     // designator [a] or [a ... b]
     CP_E_BLOCK,      // Clang block literal: type the function type, a body
+    CP_E_EXT,        // a language extension used as an expression; see
+                     //   "Extensions" below
     // statements
     CP_S_COMPOUND,   // { list }
     CP_S_EXPR,       // a;
@@ -282,6 +293,7 @@ enum {
     CP_S_LEAVE,      // __leave;
     CP_S_ATTR,       // attribute statement: attrs; (fallthrough etc)
     CP_S_LOCALLABEL, // __label__ list; list of CP_E_IDENT
+    CP_S_EXT,        // a language extension used as a statement
     // declarations
     CP_D_DECL,       // flags storage class; type base type from the
                      //   declaration specifiers; attrs specifier
@@ -297,7 +309,12 @@ enum {
     CP_D_ENUMERATOR, // text = a; attrs; cval its value, ty its type
     CP_D_STATICASSERT, // _Static_assert(a, b); spelling from tok
     CP_D_EMPTY,      // stray ; at file scope
-    CP_D_ERROR,      // unparseable region: tokens tok..ival-1
+    CP_D_ERROR,      // unparseable region: tokens tok..ival-1; at file
+                     //   scope, or as a block item that did not parse
+    CP_D_EXT,        // a language extension used as a declaration
+    CP_X_ARG,        // one part an extension captured: a the node, list
+                     //   the items of a list; text the pattern word
+                     //   ("expr"), ival its number (1-based)
     CP_NNODEKINDS
 };
 
@@ -325,6 +342,10 @@ enum {  // node flags
     CP_NF_VOLATILE     = 1<<0,
     CP_NF_INLINE       = 1<<1,
     CP_NF_GOTO         = 1<<2,
+    // CP_S_WHILE guessed from an undeclared "name(args) statement" or
+    // "name { ... }", a loop or block macro whose header is missing; a is
+    // the call or name, printed without "while"
+    CP_NF_MACROLOOP    = 1<<0,
 };
 
 struct cp_node {
@@ -354,7 +375,9 @@ struct cp_node {
     int32_t  bitwidth;  // bit-field width, or -1 for ordinary members
     int64_t  offset;    // member byte offset (bit-fields: bitoffset/8)
     int64_t  bitoffset; // member bit offset from the start of the struct
-    int32_t  endtok;    // one past the last token of the node
+    int32_t  endtok;    // one past the last token of the node (a
+                        //   parenthesized expression's tok..endtok take
+                        //   in its parentheses)
     int32_t  eflags;    // CP_EF_* for expressions
     cp_sym  *sym;       // entity declared or referenced (identifiers,
                         //   declarators, enumerators, labels, functions)
@@ -362,6 +385,11 @@ struct cp_node {
                         //   bytes, without the terminator, little-endian
                         //   for wide strings
     double   fval;      // floating value when isconst == 2
+    cp_ext  *ext;       // CP_E_EXT, CP_S_EXT, CP_D_EXT: the extension;
+                        //   text is its keyword, list its CP_X_ARGs
+    cp_node *parent;    // enclosing node; for nodes in a type (array
+                        //   sizes, struct members, type extensions) the
+                        //   declaration; null for external declarations
     cp_symref *useref_; // private
 };
 
@@ -449,6 +477,8 @@ enum {
                     //   CP_E_IDENT for a K&R identifier list; semantic:
                     //   args/nargs parameter types
     CP_T_VECTOR,    // GNU vector_size: base element, size bytes
+    CP_T_EXT,       // a language extension used as a type (syntactic
+                    //   only): expr the CP_D_EXT node
 };
 
 enum {  // builtin type keyword bits (syntactic)
@@ -502,6 +532,8 @@ enum {  // type flags
                               //   list: no code outside can name it
     CP_TF_ABI        = 1<<15, // semantic function type with ms_abi or
                               //   sysv_abi, which GCC keeps in the type
+    CP_TF_PENDING    = 1<<16, // stands for a type extension not translated
+                              //   yet (see CP_IS_PENDING)
 };
 
 struct cp_type {
@@ -513,7 +545,7 @@ struct cp_type {
     int32_t   tok;
     cp_str    name;
     cp_type  *base;
-    cp_node  *expr;
+    cp_node  *expr;     // array length as written (semantic: VLAs only)
     cp_node  *members;
     cp_node  *params;
     cp_attr  *attrs;
@@ -541,6 +573,7 @@ enum {
                     // a macro from a missing header (WINAPI, UNUSED)
     CP_A_ALIGNAS,   // _Alignas(...) / alignas(...)
     CP_A_ASMLABEL,  // asm("symbol") after a declarator
+    CP_A_EXT,       // an annotation (CP_X_ANNOT extension): ext its node
 };
 
 struct cp_attr {
@@ -553,6 +586,7 @@ struct cp_attr {
     int32_t  leading;  // an annotation macro before the type
     int32_t  beg;
     int32_t  end;
+    cp_node *ext;     // CP_A_EXT: the annotation, with its captures
 };
 
 struct cp_pragma {
@@ -600,6 +634,8 @@ struct cp_config {
                             //   and __TIMESTAMP__, shown as UTC (add the
                             //   zone offset for local time); 0 means
                             //   2000-01-01, for reproducible output
+    cp_ext   *exts;         // language extensions (see "Extensions")
+    int32_t   nexts;
 };
 
 struct cp_unit {
@@ -625,10 +661,17 @@ struct cp_unit {
     int32_t    nwarnings;
     int32_t    oom;
     int32_t    target;
+    cp_config *cfg_;      // private: for later translation passes
+    void      *xkeys_, *xops_;
+    cp_ext   **xnodes_;
+    int32_t    nxnodes_;
 };
 
 #ifndef CPARSE_MAXDEPTH
 #  define CPARSE_MAXDEPTH 1000  // nesting limit, bounds stack use
+#endif
+#ifndef CPARSE_MAXPASSES
+#  define CPARSE_MAXPASSES 8    // translation passes (cp_later)
 #endif
 #ifndef CPARSE_MAXERRORS
 #  define CPARSE_MAXERRORS 100  // diagnostics kept, per kind (all are counted)
@@ -764,6 +807,11 @@ typedef int32_t (*cp_visitor)(void *ctx, cp_node *node, cp_node *parent);
 void cp_walk(cp_node *root, cp_visitor, void *ctx);
 void cp_walkunit(cp_unit *, cp_visitor, void *ctx);
 
+// Like cp_walk, but also into types and annotations: parameters, struct
+// members, array sizes, typeof, type extensions and annotation nodes.
+// Each node is visited once.
+void cp_walkall(cp_node *root, cp_visitor, void *ctx);
+
 // The function a call expression calls directly (null for calls through
 // pointers), and every direct call of the named function: a list whose
 // node is the call expression and sym the calling function.
@@ -782,16 +830,366 @@ enum {
     CP_IS_SIGNED   = 1<<12, CP_IS_UNSIGNED = 1<<13, CP_IS_CONST    = 1<<14,
     CP_IS_VOLATILE = 1<<15, CP_IS_COMPLETE = 1<<16, CP_IS_VECTOR   = 1<<17,
     CP_IS_VARIADIC = 1<<18, CP_IS_BOOL     = 1<<19,
+    CP_IS_PENDING  = 1<<20,  // built on a type extension's stand-in, so
+                             //   only known after it is translated
 };
 int32_t  cp_typeis(cp_type *, int32_t what);
 cp_type *cp_strip(cp_type *);
 cp_type *cp_target(cp_type *);
+
+// Whether two types are the same, as C's compatible types, ignoring
+// typedefs and top-level qualifiers: int and signed are, int and long
+// are not.
+int32_t  cp_sametype(cp_type *, cp_type *);
 
 // The value of an integer constant expression; false if e is not one.
 int32_t cp_constint(cp_node *e, int64_t *value);
 
 // A diagnostic as a compiler prints it: "file.c:3:7: error: message".
 cp_str cp_errorstr(cp_arena *, cp_error *);
+
+// ---- Extensions
+//
+// Add features to C and translate them to plain C, or check C in ways a
+// compiler does not. An extension is a cp_ext: where it appears, a
+// pattern, and what to do with each use. Nothing is built in; a few
+// general parts combine:
+//
+//   grammar      new statements, expressions, operators, declarations,
+//                types and annotations, from patterns
+//   translation  templates and edits to the original source, applied in
+//                passes until no extension is left
+//   analysis     the typed tree (every node, through a node pass), and
+//                each function's control flow graph with a dataflow solver
+//
+//     static cp_ext exts[] = {
+//         {CP_X_STMT, "unless ($expr) $stmt", "if (!($1)) $2"},
+//         {CP_X_STMT, "swap($expr, $expr);",
+//          "{ $t1 tmp$# = $1; $1 = $2; $2 = tmp$#; }"},
+//         {CP_X_EXPR, "$expr |> $expr", "$2($1)"},
+//     };
+//     cfg.exts = exts;
+//     cfg.nexts = 3;
+//     cp_unit *u = cp_parse(&a, src, CP_STR("main.c"), &cfg);
+//     cp_str c = cp_transpile(&a, u);  // the main file, as plain C
+//
+// The whole tool, with compiler-style options and a mode that runs the
+// compiler on the result (make CC="tool cc"), is one call to
+// cp_transpilemain in the hosted part. The examples directory has
+// translators for generics, overloading, operators and methods, type
+// inference, defer, nested functions, coroutines, labelled break, string
+// switches, and an ownership checker.
+//
+// The output is the original source with only the extensions replaced:
+// includes, macros, comments and layout stay, so it builds with the
+// project's usual compiler and flags. Extensions are parsed and analyzed
+// with the rest of the code: what they capture has types, and names are
+// bound to their declarations.
+//
+// Where (cp_ext.where). A pattern's first token is its keyword: an
+// identifier, one of C's keywords, or a punctuator or stray character
+// such as @. It is recognized as
+//
+//     CP_X_STMT   a statement
+//     CP_X_EXPR   an expression; or, when the pattern starts with $expr,
+//                 an operator after an operand: infix if it also ends with
+//                 $expr ("$expr |> $expr", binding as tightly as the C
+//                 operator its first token is, or as || if none), postfix
+//                 otherwise ("$expr ?")
+//     CP_X_DECL   a declaration at file or block scope, or a struct member
+//     CP_X_TYPE   a type specifier: "vec($type) v;"
+//     CP_X_ANNOT  an annotation, wherever attributes go: before or after
+//                 the specifiers, after a * in a declarator, after a
+//                 declarator's name ("char *own p", "nonnull int *q"). It
+//                 becomes a CP_A_EXT attribute (see cp_annotation) and is
+//                 erased from the output unless it has an output or rewrite
+//     CP_X_NODE   no syntax: its rewrite sees every node of the file
+//                 being translated (not those of headers), inner nodes
+//                 first, to translate or check plain C
+//
+// An identifier keyword declared as an ordinary name in scope is that
+// name, unless the extension has CP_XF_OVERRIDE. With that flag, and for
+// C's keywords and punctuators, an extension applies only where the rest
+// of its pattern can start: "break $name;" leaves plain "break;" alone.
+// Several extensions may share a keyword; the newest that can start
+// wins.
+//
+// Patterns. Other words and punctuators must appear as written. Words
+// starting with $ capture:
+//
+//     $expr    an expression (no top-level comma)
+//     $exprs   expressions separated by commas, maybe none
+//     $type    a type name: int, struct point *, char (*)[4]; just
+//              specifiers and pointers when "(" or "[" follows it
+//     $types   type names separated by commas
+//     $name    an identifier
+//     $names   identifiers separated by commas
+//     $stmt    a statement
+//     $block   a compound statement { ... }
+//     $decl    a declaration with its ';', or a function definition
+//     $var     one declaration without ';', as in a for loop: int i = 0
+//     $params  a parameter list without the parentheses: int a, char *b
+//     $newtype a new type name, usable in the rest of the pattern
+//     $newtypes  new type names separated by commas
+//     $tokens  any balanced tokens, up to the next part of the pattern
+//
+// and $[ ... $] groups them: "$[ ... $]?" is optional, "$]*" repeats any
+// number of times, "$]+" at least once, and "$|" separates alternatives,
+// the first that can start being taken:
+//
+//     "when ($expr) $stmt $[ otherwise $stmt $]?"
+//     "match ($expr) { $[ case $expr : $stmt $]* $[ default : $stmt $]? }"
+//     "max $[ < $types > $| ( $exprs ) $]"
+//
+// Captures are numbered by their place in the pattern, 1 up. One that
+// did not match is empty; one in a repeated group is a list, an item for
+// each time. A list stops at a comma the pattern itself needs: "$exprs,
+// $types" splits at the first type. Names that $var, $params and $newtype
+// declare are visible to the rest of the extension only: the pattern gets
+// a scope of its own. Other declarations (from $decl) are visible after
+// it as usual, so in "generic($newtypes) $decl", T in "generic(T) T
+// max(T a, T b) { ... }" is a type name in the function, and the
+// function itself is local to the extension, like a C++ template.
+//
+// Templates and rewriting. Text given to cp_ext.output and to the
+// rewriting functions below (cp_replace, cp_rwfmt, ...) may hold:
+//
+//     $1..$9, ${10}  capture n of the extension, as its source text with
+//                    all extensions inside it translated
+//     $t1        the type of capture n, as C (cp_typename)
+//     $#         a number unique to this use of the extension, for names
+//     %s %S %d   a char *, a cp_str, an int (not in cp_ext.output)
+//     %N         a node, as source text with its extensions translated
+//     %T         a type, as C, with typedef names for structs
+//     %D         a declaration: a cp_type * and a cp_str name, as in
+//                int (*name)[4]
+//     %L         a #line directive for where a node starts, on a line of
+//                its own (text after edits that add lines gets one anyway)
+//     %%         a percent sign
+//
+// Extensions are translated innermost first, so a rewrite function sees
+// the captures already translated. Edits refer to nodes and are applied
+// when the output is produced, so their order rarely matters: inserting
+// before a statement and replacing an extension around it both work.
+// Where a capture came out of a macro, it is copied as the macro
+// expanded; an extension itself must start and end outside macro bodies
+// (a whole macro use is fine). Lines the translation removes are kept as
+// blank lines, and a #line follows text that adds lines, so compilers
+// report the original line numbers.
+//
+// Passes. When a translation writes another extension's syntax, or a
+// rewrite function calls cp_later because something it needs is not
+// known yet (the type of a call to a function whose return type is
+// still an extension, say), cp_transpile parses the result again, as
+// the original was parsed, and translates what is left: up to
+// CPARSE_MAXPASSES times. Type extensions not yet translated have a
+// stand-in type for which cp_typeis(t, CP_IS_PENDING) is true.
+//
+// Hooks. The parse hook runs right after the pattern has matched, still
+// in the extension's scope. It can match more syntax (cp_xmatch,
+// cp_xpeek), declare more extensions (cp_xdefine) and names (cp_xdeclare),
+// and give an expression extension its type (self->ty). For a type
+// extension, self->ty is the type it stands for; without one it is a
+// pending stand-in. The rewrite hook runs during cp_transpile in place
+// of the output template, and the finish hook once after an extension's
+// last use (to emit a table of everything it saw, say). A parse hook may
+// run more than once for the same tokens when the parser looks ahead;
+// keep its effects to the node it is given.
+
+typedef struct cp_xparser  cp_xparser;   // the parser, in a parse hook
+typedef struct cp_rewriter cp_rewriter;
+
+// where an extension appears (cp_ext.where)
+enum { CP_X_STMT = 1, CP_X_EXPR, CP_X_DECL, CP_X_TYPE, CP_X_NODE, CP_X_ANNOT };
+
+struct cp_ext {
+    int32_t     where;    // CP_X_*
+    char const *syntax;   // "keyword pattern..."
+    char const *output;   // template replacing each use; null to use
+                          //   rewrite, or to remove the use when neither
+    void (*parse)(cp_xparser *, cp_node *self, void *ctx);
+    void (*rewrite)(cp_rewriter *, cp_node *self, void *ctx);
+    void *ctx;
+    void (*finish)(cp_rewriter *, void *ctx);  // once, after the last use
+    int32_t     flags;    // CP_XF_*
+};
+
+enum {
+    // the keyword is recognized even where it is declared as an ordinary
+    // name, wherever the rest of the pattern can start: "area($exprs)"
+    // takes over calls of a function named area (for overloading), and
+    // leaves other uses of the name alone
+    CP_XF_OVERRIDE = 1<<0,
+};
+
+// Capture n (1-based, as in $n) of an extension node: the captured node,
+// or the first item of a list (null when empty), including a capture in a
+// repeated group (its items are the nodes, or CP_X_ARGs for lists and
+// $tokens). For $tokens it is the CP_X_ARG, whose tok..endtok are the
+// tokens. Null if there is no such capture, or it did not match.
+cp_node *cp_arg(cp_node *ext, int32_t n);
+int32_t  cp_nargs(cp_node *ext);
+
+// Parse hooks. cp_xpeek and cp_xaccept test the next token's spelling;
+// cp_xmatch matches more pattern, appending its captures to self (so
+// optional and repeated parts are a loop in C, and names it declares go in
+// the extension's scope if its own pattern made one); cp_xerror reports a
+// parse error and does not return. cp_xdefine adds an extension from here
+// on; it and its strings must stay alive as long as the parse. cp_xdeclare
+// declares a name the translation will define (CP_SYM_VAR, CP_SYM_FUNC,
+// CP_SYM_TYPEDEF or CP_SYM_ENUMCONST) where the extension appears, so
+// later code that uses it is understood. cp_xfmt formats into the parser's
+// arena (for building such strings); cp_xtype is a type by name ("int",
+// "size_t", "struct point") or null.
+int32_t  cp_xpeek(cp_xparser *, char const *token);
+int32_t  cp_xaccept(cp_xparser *, char const *token);
+void     cp_xmatch(cp_xparser *, cp_node *self, char const *pattern);
+void     cp_xerror(cp_xparser *, char const *msg);
+void     cp_xwarn(cp_xparser *, cp_node *, char const *msg);
+void     cp_xdefine(cp_xparser *, cp_ext *);
+void     cp_xdeclare(cp_xparser *, cp_str name, cp_type *, int32_t kind);
+char    *cp_xfmt(cp_xparser *, char const *fmt, ...);
+cp_type *cp_xtype(cp_xparser *, char const *name);
+cp_type *cp_xpointer(cp_xparser *, cp_type *to);
+cp_unit *cp_xunit(cp_xparser *);
+void    *cp_xalloc(cp_xparser *, ptrdiff_t size);  // zeroed, lives with the unit
+
+// Translate the extensions in the main file, or in file number `file`.
+// Returns the file's new text, or a null string if the arena runs out.
+// Problems (an extension that starts inside a macro, a template naming a
+// capture the extension lacks) are added to u->errors, allocated in the
+// same arena.
+cp_str cp_transpile(cp_arena *, cp_unit *);
+cp_str cp_transpilefile(cp_arena *, cp_unit *, int32_t file);
+
+// Rewrite hooks. Edits apply to the source text of a node, or with
+// cp_replacerange of tokens tok..endtok-1 (a label's "name:", say); the
+// format is described above. cp_insertstart and cp_insertend insert just
+// inside a node, after its first token and before its last: inside a
+// block's braces. cp_rwprepend and cp_rwappend add text at the start and
+// end of the file being translated. cp_rwtext is a node's text with the
+// edits made so far, cp_rwsubst replaces whole identifiers in a text
+// (outside strings and comments), and cp_rwerror and cp_rwwarn report a
+// problem at a node (an analysis that only checks makes no edits), and
+// cp_later leaves this use for the next pass.
+void     cp_replace(cp_rewriter *, cp_node *, char const *fmt, ...);
+void     cp_replacerange(cp_rewriter *, int32_t tok, int32_t endtok, char const *fmt, ...);
+void     cp_insertbefore(cp_rewriter *, cp_node *, char const *fmt, ...);
+void     cp_insertafter(cp_rewriter *, cp_node *, char const *fmt, ...);
+void     cp_insertstart(cp_rewriter *, cp_node *, char const *fmt, ...);
+void     cp_insertend(cp_rewriter *, cp_node *, char const *fmt, ...);
+void     cp_remove(cp_rewriter *, cp_node *);
+void     cp_rwprepend(cp_rewriter *, char const *fmt, ...);
+void     cp_rwappend(cp_rewriter *, char const *fmt, ...);
+cp_str   cp_rwtext(cp_rewriter *, cp_node *);
+cp_str   cp_rwfmt(cp_rewriter *, char const *fmt, ...);
+cp_str   cp_rwsubst(cp_rewriter *, cp_str text, cp_str from, cp_str to);
+void     cp_rwerror(cp_rewriter *, cp_node *, char const *fmt, ...);
+void     cp_rwwarn(cp_rewriter *, cp_node *, char const *fmt, ...);
+void     cp_later(cp_rewriter *);
+cp_unit *cp_rwunit(cp_rewriter *);
+void    *cp_rwalloc(cp_rewriter *, ptrdiff_t size);  // zeroed, in the arena below
+cp_arena *cp_rwarena(cp_rewriter *);  // cp_transpile's, for cp_buildcfg and more
+
+// The annotation with this keyword on a declarator, a declaration or a
+// type name (a CP_X_ANNOT extension node, whose captures are its
+// arguments), or null. It looks in the node's attributes, then in the
+// syntactic type (after each *), then for a declarator in its
+// declaration's specifiers: "char *own p", "own char *p" and
+// "char *p own" all find "own".
+cp_node *cp_annotation(cp_node *, char const *keyword);
+
+// An attribute in a list by name: "ns::x" for [[ns::x(...)]], "x" for
+// __attribute__((x)) or __attribute__((__x__)), [[x]], __declspec(x), or
+// an annotation's keyword. Null if none.
+cp_attr *cp_findattr(cp_unit *, cp_attr *list, char const *name);
+
+// The enclosing node of a kind (CP_S_COMPOUND, CP_D_FUNC, ...), and the
+// external declaration a node is in.
+cp_node *cp_ancestor(cp_node *, int32_t kind);
+cp_node *cp_toplevel(cp_node *);
+
+// ---- Control flow
+//
+// A function as basic blocks of steps, in the order they run, for
+// analyses that follow the paths through it: what is initialized, freed,
+// locked, owned or null where. Each block's steps run in order, then
+// control goes to one of its successors. A block that branches on a
+// condition (cond) goes to succ[0] when it is true and succ[1] when it is
+// false; a switch goes to its cases in order, then to the default or the
+// end. Expressions are steps as a whole: walk them for the order inside
+// (&&, || and ?: included).
+//
+//     CP_STEP_EVAL    node, a full expression, is evaluated (a statement,
+//                     a condition, a for loop's increment, a return value)
+//     CP_STEP_DECL    node, a declarator, comes into scope: its
+//                     initializer (node->a) is evaluated. Parameters
+//                     come first, in the entry block
+//     CP_STEP_KILL    node, a declarator, reaches the end of its lifetime:
+//                     at the end of its block, or on a break, continue,
+//                     goto or return (at) that leaves the block
+//     CP_STEP_RETURN  node, a return statement, leaves the function
+//
+// The exit block has no steps; every return and the end of the body go
+// there. Code after a jump is in blocks without predecessors.
+
+enum { CP_STEP_EVAL, CP_STEP_DECL, CP_STEP_KILL, CP_STEP_RETURN };
+
+typedef struct {
+    int32_t  kind;
+    cp_node *node;
+    cp_node *at;      // the statement or declaration it belongs to
+} cp_step;
+
+typedef struct cp_block cp_block;
+struct cp_block {
+    int32_t    id;    // index in cp_cfg.blocks
+    cp_step   *steps;
+    int32_t    nsteps;
+    cp_block **succ;
+    int32_t    nsucc;
+    cp_block **pred;
+    int32_t    npred;
+    cp_node   *cond;  // the condition it branches on, if it does
+};
+
+typedef struct {
+    cp_block **blocks;
+    int32_t    nblocks;
+    cp_block  *entry, *exit;
+    cp_node   *func;
+} cp_cfg;
+
+// The graph of a function definition (CP_D_FUNC); null if the arena runs
+// out.
+cp_cfg *cp_buildcfg(cp_arena *, cp_node *func);
+
+// Solve a dataflow problem: find, for every block, the state where it
+// starts (or, backward, where it ends), by applying transfer to blocks
+// and merging what reaches each from its predecessors (successors) until
+// nothing changes. A state is size bytes that the callbacks define:
+//
+//     init      a block's state before anything reaches it: the entry
+//               block's starting state, and for the others the identity
+//               of merge (nothing known yet)
+//     merge     join from into into, where paths meet
+//     transfer  apply a block's steps to a state in place, in order (or
+//               backward, last first)
+//     edge      optional: refine a state along one edge, the succ'th of
+//               block from: after "if (p)", p is not null on succ 0
+//
+// Returns the states, size bytes per block in cp_cfg.blocks order, or
+// null if the arena runs out. The states (and those handed to the
+// callbacks) start 16-byte aligned, so a size that is a multiple of its
+// type's alignment makes every state an aligned object. Replay a block's steps from its state to
+// report what happens at each. merge must be monotone for the solver to
+// finish; it gives up after a generous number of rounds.
+typedef void (*cp_dfinit)(void *ctx, cp_block *, void *state);
+typedef void (*cp_dfmerge)(void *ctx, void *into, void const *from);
+typedef void (*cp_dftransfer)(void *ctx, cp_block *, void *state);
+typedef void (*cp_dfedge)(void *ctx, cp_block *from, int32_t succ, void *state);
+void *cp_dataflow(cp_arena *, cp_cfg *, int32_t backward, ptrdiff_t size, void *ctx,
+                  cp_dfinit init, cp_dfmerge merge, cp_dftransfer transfer, cp_dfedge edge);
 
 #ifdef CPARSE_HOSTED
 // ---- Hosted helpers (define CPARSE_HOSTED with CPARSE_IMPLEMENTATION)
@@ -820,6 +1218,25 @@ cp_unit *cp_parsefile(cp_arena *, char const *path, int argc, char **argv);
 // Read a whole file into the arena (null-terminated); a null string if
 // it cannot be read. Usable as cp_config.readfile.
 cp_str cp_readfile(void *ctx, cp_str path, cp_arena *);
+
+// A complete translator for a set of extensions, as main:
+//
+//     int main(int argc, char **argv)
+//     {
+//         return cp_transpilemain(argc, argv, exts, countof(exts));
+//     }
+//
+// It works two ways:
+//
+//     tool [options] file.c [-o out.c]   translate to out.c (or stdout)
+//     tool cc [compiler args...]         translate each .c file, then run
+//                                        the compiler on the results
+//
+// The second form drops into a build: make CC="tool cc". Options are as
+// for cp_hostconfig; in the second form the compiler's own arguments are
+// used, and the compiler is asked for its macros. Errors are printed to
+// stderr; warnings too with -Wcparse. Returns the exit status.
+int cp_transpilemain(int argc, char **argv, cp_ext *, int32_t nexts);
 #endif
 
 #ifdef __cplusplus
@@ -832,6 +1249,7 @@ cp_str cp_readfile(void *ctx, cp_str path, cp_arena *);
 // ======================================================================
 #ifdef CPARSE_IMPLEMENTATION
 #include <setjmp.h>
+#include <stdarg.h>
 #ifdef CPARSE_HOSTED
 #  include <stdio.h>
 #  include <stdlib.h>
@@ -908,12 +1326,33 @@ static void *cp_alloc(cp_mem *m, iz count, iz size, iz align)
     return r;
 }
 
+// Like cp_alloc, without zeroing: for arrays the caller fills.
+static void *cp_allocraw(cp_mem *m, iz count, iz size, iz align)
+{
+    cp_arena *a = m->arena;
+    iz pad = -(uintptr_t)a->beg & (uintptr_t)(align - 1);
+    if (count < 0 || count >= (a->end - a->beg - pad)/size) {
+        longjmp(*m->oom, 1);
+    }
+    char *r = a->beg + pad;
+    a->beg += pad + count*size;
+    return r;
+}
+
 static cp_str cp_span(char *beg, char *end)
 {
     cp_str r = {0};
     r.data = beg;
     r.len  = beg ? end - beg : 0;
     return r;
+}
+
+// Eight bytes at p as a little-endian word (compilers make this one load).
+static u64 cp_load64(char *p)
+{
+    u8 *b = (u8 *)p;
+    return (u64)b[0] | (u64)b[1]<<8 | (u64)b[2]<<16 | (u64)b[3]<<24 |
+           (u64)b[4]<<32 | (u64)b[5]<<40 | (u64)b[6]<<48 | (u64)b[7]<<56;
 }
 
 static b32 cp_equals(cp_str a, cp_str b)
@@ -987,9 +1426,133 @@ static cp_map *cp_upsert(cp_map **m, cp_str key, cp_mem *perm)
 static b32 cp_isdigit(i32 c)  { return c>='0' && c<='9'; }
 static b32 cp_isxdigit(i32 c) { return cp_isdigit(c) || ((c|32)>='a' && (c|32)<='f'); }
 static b32 cp_isalpha(i32 c)  { return (c|32)>='a' && (c|32)<='z'; }
+
+// Character classes for the lexer's inner loops: CP_CI identifier
+// character (letters, digits, _ $ and every byte of a UTF-8 sequence),
+// CP_CS horizontal space (space \t \r \f \v).
+enum { CP_CI = 1, CP_CS = 2 };
+static const u8 cp_cclass[256] = {
+    0,0,0,0,0,0,0,0, 0,2,0,2,2,2,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    2,0,0,0,1,0,0,0, 0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1, 1,1,0,0,0,0,0,0,
+    0,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,0,0,0,0,1,
+    0,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,0,0,0,0,0,
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
+};
+
 static b32 cp_isident(i32 c)
 {
-    return cp_isalpha(c) || cp_isdigit(c) || c=='_' || c=='$' || c>=0x80;
+    return cp_cclass[c & 255] & CP_CI;
+}
+
+// Bit 7 of each byte of the result is set where w has byte c (exact for
+// the lowest such byte, which is all the callers use).
+static u64 cp_bytemask(u64 w, u8 c)
+{
+    u64 x = w ^ (0x0101010101010101u * c);
+    return (x - 0x0101010101010101u) & ~x & 0x8080808080808080u;
+}
+
+static i32 cp_ctz64(u64 x)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(x);
+#else
+    i32 n = 0;
+    while (!(x & 1)) { x >>= 1; n++; }
+    return n;
+#endif
+}
+
+// First byte in [p, e) that is a or b, or e: eight bytes at a time.
+static char *cp_find2(char *p, char *e, u8 a, u8 b)
+{
+    for (; e - p >= 8; p += 8) {
+        u64 w = cp_load64(p);
+        u64 m = cp_bytemask(w, a) | cp_bytemask(w, b);
+        if (m) return p + cp_ctz64(m)/8;
+    }
+    for (; p < e; p++) {
+        if ((u8)*p == a || (u8)*p == b) return p;
+    }
+    return e;
+}
+
+// Names are interned: one record per spelling, so that comparing
+// names is comparing pointers, and what is known about a name (its macro)
+// hangs on it.
+typedef struct cp_ppmacro cp_ppmacro;
+typedef struct cp_name cp_name;
+struct cp_name {
+    cp_str      name;
+    u64         hash;
+    cp_ppmacro *macro;  // the current definition, or null
+    i32         kw;     // keyword kind (CP_IDENT if none), once kwknown
+    b32         kwknown;
+};
+
+typedef struct {
+    struct cp_idslot { u64 hash; cp_name *id; } *slots;  // linear probing
+    i32 cap;  // power of two
+    i32 len;
+} cp_idtab;
+
+static u64 cp_strhash(char *p, iz n)
+{
+    u64 h = 0x9e3779b97f4a7c15u ^ (u64)n;
+    for (; n >= 8; p += 8, n -= 8) {
+        h = (h ^ cp_load64(p)) * 0xbf58476d1ce4e5b9u;
+        h ^= h >> 31;
+    }
+    if (n) {
+        u64 w = 0;
+        for (iz i = 0; i < n; i++) w |= (u64)(u8)p[i] << 8*i;
+        h = (h ^ w) * 0x94d049bb133111ebu;
+    }
+    h ^= h >> 32;
+    h *= 0xd6e8feb86659fd93u;
+    h ^= h >> 32;
+    return h;
+}
+
+// The record for a name, made if new and perm is given (else null).
+static cp_name *cp_intern(cp_idtab *t, cp_str name, cp_mem *perm)
+{
+    u64 h = cp_strhash(name.data, name.len);
+    u32 i = 0;
+    if (t->cap) {
+        u32 mask = (u32)t->cap - 1;
+        for (i = (u32)h & mask; t->slots[i].id; i = (i + 1) & mask) {
+            if (t->slots[i].hash == h && cp_equals(t->slots[i].id->name, name)) return t->slots[i].id;
+        }
+    }
+    if (!perm) return 0;
+    if (2*(t->len + 1) > t->cap) {  // grow: at most half full
+        i32 cap = t->cap ? t->cap*2 : 1024;
+        struct cp_idslot *slots = cp_new(perm, cap, struct cp_idslot);
+        u32 mask = (u32)cap - 1;
+        for (i32 k = 0; k < t->cap; k++) {
+            if (!t->slots[k].id) continue;
+            u32 j = (u32)t->slots[k].hash & mask;
+            while (slots[j].id) j = (j + 1) & mask;
+            slots[j] = t->slots[k];
+        }
+        t->slots = slots;
+        t->cap = cap;
+        for (i = (u32)h & mask; t->slots[i].id; i = (i + 1) & mask) {}
+    }
+    // the spelling is kept with the record, one cache line for both
+    cp_name *id = (cp_name *)cp_alloc(perm, 1, (iz)sizeof(cp_name) + name.len + 1, (iz)cp_alignof(cp_name));
+    char *copy = (char *)(id + 1);
+    if (name.len) cp_memcpy(copy, name.data, name.len);
+    id->name = cp_span(copy, copy + name.len);
+    id->hash = h;
+    t->slots[i].hash = h;
+    t->slots[i].id = id;
+    t->len++;
+    return id;
 }
 
 // ----------------------------------------------------------------------
@@ -1116,7 +1679,7 @@ static i32 cp_keyword(cp_map *kw, cp_str s)
 typedef struct cp_hideset cp_hideset;
 struct cp_hideset {
     cp_hideset *next;
-    cp_str      name;
+    cp_name   *id;
 };
 
 typedef struct cp_pptok cp_pptok;
@@ -1132,38 +1695,84 @@ struct cp_pptok {
     cp_str      doc;
     i32         noexpand; // painted blue: never expand again
     i32         lmline, lmfile;  // CP_PP_LINE: the line and file it names
+    cp_name   *id;       // identifiers, when lexed with an ident table
 };
 
-typedef struct {
-    cp_str text;
-    i32    kind;
-} cp_punct;
-
-// Longest first within each leading character. (CP_P, not S(): a
-// compound literal is not a constant initializer in strict C99.)
-#define CP_P(s) {s, sizeof(s)-1}
-static const cp_punct cp_puncts[] = {
-    {CP_P("%:%:"), CP_HASHHASH}, {CP_P("..."), CP_ELLIPSIS},
-    {CP_P("<<="), CP_SHLEQ}, {CP_P(">>="), CP_SHREQ}, {CP_P("->"), CP_ARROW},
-    {CP_P("++"), CP_INC}, {CP_P("--"), CP_DEC}, {CP_P("<<"), CP_SHL},
-    {CP_P(">>"), CP_SHR}, {CP_P("<="), CP_LE}, {CP_P(">="), CP_GE},
-    {CP_P("=="), CP_EQ}, {CP_P("!="), CP_NE}, {CP_P("&&"), CP_ANDAND},
-    {CP_P("||"), CP_OROR}, {CP_P("*="), CP_MULEQ}, {CP_P("/="), CP_DIVEQ},
-    {CP_P("%="), CP_MODEQ}, {CP_P("+="), CP_ADDEQ}, {CP_P("-="), CP_SUBEQ},
-    {CP_P("&="), CP_ANDEQ}, {CP_P("^="), CP_XOREQ}, {CP_P("|="), CP_OREQ},
-    {CP_P("##"), CP_HASHHASH}, {CP_P("<:"), CP_LBRACK},
-    {CP_P(":>"), CP_RBRACK}, {CP_P("<%"), CP_LBRACE}, {CP_P("%>"), CP_RBRACE},
-    {CP_P("%:"), CP_HASH}, {CP_P("["), CP_LBRACK}, {CP_P("]"), CP_RBRACK},
-    {CP_P("("), CP_LPAREN}, {CP_P(")"), CP_RPAREN}, {CP_P("{"), CP_LBRACE},
-    {CP_P("}"), CP_RBRACE}, {CP_P("."), CP_DOT}, {CP_P("&"), CP_AMP},
-    {CP_P("*"), CP_STAR}, {CP_P("+"), CP_PLUS}, {CP_P("-"), CP_MINUS},
-    {CP_P("~"), CP_TILDE}, {CP_P("!"), CP_NOT}, {CP_P("/"), CP_SLASH},
-    {CP_P("%"), CP_PERCENT}, {CP_P("<"), CP_LT}, {CP_P(">"), CP_GT},
-    {CP_P("^"), CP_XOR}, {CP_P("|"), CP_OR}, {CP_P("?"), CP_QUESTION},
-    {CP_P(":"), CP_COLON}, {CP_P(";"), CP_SEMI}, {CP_P("="), CP_ASSIGN},
-    {CP_P(","), CP_COMMA}, {CP_P("#"), CP_HASH},
-};
-#undef CP_P
+// The punctuator at s (s < e), the longest that matches. Sets *end past
+// it; CP_OTHER if there is none. ("<::" is not a digraph in C++,
+// but it is in C.)
+static i32 cp_punct(char *s, char *e, char **end)
+{
+    char c1 = e - s > 1 ? s[1] : 0;
+    char c2 = e - s > 2 ? s[2] : 0;
+    i32 k = CP_OTHER, n = 1;
+    switch (*s) {
+    case '[': k = CP_LBRACK; break;
+    case ']': k = CP_RBRACK; break;
+    case '(': k = CP_LPAREN; break;
+    case ')': k = CP_RPAREN; break;
+    case '{': k = CP_LBRACE; break;
+    case '}': k = CP_RBRACE; break;
+    case '~': k = CP_TILDE; break;
+    case '?': k = CP_QUESTION; break;
+    case ';': k = CP_SEMI; break;
+    case ',': k = CP_COMMA; break;
+    case '.':
+        if (c1 == '.' && c2 == '.') { k = CP_ELLIPSIS; n = 3; } else k = CP_DOT;
+        break;
+    case '-':
+        if (c1 == '>') { k = CP_ARROW; n = 2; }
+        else if (c1 == '-') { k = CP_DEC; n = 2; }
+        else if (c1 == '=') { k = CP_SUBEQ; n = 2; }
+        else k = CP_MINUS;
+        break;
+    case '+':
+        if (c1 == '+') { k = CP_INC; n = 2; }
+        else if (c1 == '=') { k = CP_ADDEQ; n = 2; }
+        else k = CP_PLUS;
+        break;
+    case '<':
+        if (c1 == '<') { if (c2 == '=') { k = CP_SHLEQ; n = 3; } else { k = CP_SHL; n = 2; } }
+        else if (c1 == '=') { k = CP_LE; n = 2; }
+        else if (c1 == ':') { k = CP_LBRACK; n = 2; }
+        else if (c1 == '%') { k = CP_LBRACE; n = 2; }
+        else k = CP_LT;
+        break;
+    case '>':
+        if (c1 == '>') { if (c2 == '=') { k = CP_SHREQ; n = 3; } else { k = CP_SHR; n = 2; } }
+        else if (c1 == '=') { k = CP_GE; n = 2; }
+        else k = CP_GT;
+        break;
+    case '=': if (c1 == '=') { k = CP_EQ; n = 2; } else k = CP_ASSIGN; break;
+    case '!': if (c1 == '=') { k = CP_NE; n = 2; } else k = CP_NOT; break;
+    case '*': if (c1 == '=') { k = CP_MULEQ; n = 2; } else k = CP_STAR; break;
+    case '/': if (c1 == '=') { k = CP_DIVEQ; n = 2; } else k = CP_SLASH; break;
+    case '^': if (c1 == '=') { k = CP_XOREQ; n = 2; } else k = CP_XOR; break;
+    case '&':
+        if (c1 == '&') { k = CP_ANDAND; n = 2; }
+        else if (c1 == '=') { k = CP_ANDEQ; n = 2; }
+        else k = CP_AMP;
+        break;
+    case '|':
+        if (c1 == '|') { k = CP_OROR; n = 2; }
+        else if (c1 == '=') { k = CP_OREQ; n = 2; }
+        else k = CP_OR;
+        break;
+    case '#': if (c1 == '#') { k = CP_HASHHASH; n = 2; } else k = CP_HASH; break;
+    case ':': if (c1 == '>') { k = CP_RBRACK; n = 2; } else k = CP_COLON; break;
+    case '%':
+        if (c1 == ':') {
+            if (c2 == '%' && e - s > 3 && s[3] == ':') { k = CP_HASHHASH; n = 4; }
+            else { k = CP_HASH; n = 2; }
+        }
+        else if (c1 == '=') { k = CP_MODEQ; n = 2; }
+        else if (c1 == '>') { k = CP_RBRACE; n = 2; }
+        else k = CP_PERCENT;
+        break;
+    }
+    if (k != CP_OTHER) *end = s + n;
+    return k;
+}
 
 // Token kinds only the preprocessor sees.
 enum {
@@ -1180,6 +1789,7 @@ typedef struct {
     b32         keepcomments;
     i32       (*internfile)(void *ctx, cp_str name);
     void       *ctx;
+    cp_idtab   *ids;  // intern identifiers here, if not null
 } cp_lexstate;
 
 // Scan the extent of a string or character literal starting at the quote.
@@ -1214,28 +1824,57 @@ static char *cp_skipsplices(char *p, char *e)
     }
 }
 
-static cp_pptok *cp_lexfile(cp_lexstate *ls, cp_str src, i32 file)
+// A position in one buffer being lexed, one token at a time.
+typedef struct {
+    char   *s, *e;       // next byte, end
+    char   *linestart;
+    i32     line;
+    i32     flags;       // CP_TF_* for the next token
+    i32     file;
+    i32     docend;      // line the doc comment ended on
+    cp_str  doc;
+} cp_lexer;
+
+static void cp_lexinit(cp_lexer *lx, cp_str src, i32 file)
 {
-    cp_mem *m = ls->mem;
-    cp_pptok head = {0};
-    cp_pptok *tail = &head;
     char *s = src.data;
     char *e = src.data + src.len;
     if (e - s >= 3 && (u8)s[0] == 0xef && (u8)s[1] == 0xbb && (u8)s[2] == 0xbf) {
         s += 3;  // UTF-8 byte order mark
     }
-    char *linestart = s;
-    i32 line = 1;
-    i32 flags = CP_TF_BOL;
-    cp_str doc = {0};
-    i32 docend = -1;  // line the doc comment ended on
+    lx->s = s;
+    lx->e = e;
+    lx->linestart = s;
+    lx->line = 1;
+    lx->flags = CP_TF_BOL;
+    lx->file = file;
+    lx->docend = -1;
+    lx->doc.data = 0;
+    lx->doc.len = 0;
+}
 
-    for (;;) {
+// Lex the next token into *t, which must be zeroed. At the end of the
+// buffer it is CP_EOF, again on every later call.
+static void cp_lex(cp_lexstate *ls, cp_lexer *lx, cp_pptok *t)
+{
+    cp_mem *m = ls->mem;
+    char *s = lx->s;
+    char *e = lx->e;
+    char *linestart = lx->linestart;
+    i32 line = lx->line;
+    i32 flags = lx->flags;
+    i32 file = lx->file;
+    cp_str doc = lx->doc;
+    i32 docend = lx->docend;
+
+    {
         // whitespace and comments
         for (;;) {
             if (s >= e) break;
             char c = *s;
-            if (c == '\n') {
+            if (cp_cclass[(u8)c] & CP_CS) {
+                s++; flags |= CP_TF_SPACE;
+            } else if (c == '\n') {
                 s++; line++; linestart = s;
                 flags = CP_TF_BOL | CP_TF_SPACE;
             } else if (c==' ' || c=='\t' || c=='\r' || c=='\f' || c=='\v') {
@@ -1247,9 +1886,10 @@ static cp_pptok *cp_lexfile(cp_lexstate *ls, cp_str src, i32 file)
             } else if (c=='/' && cp_skipsplices(s+1, e) < e && *cp_skipsplices(s+1, e)=='/') {
                 char *beg = s;
                 i32 bline = line, bcol = (i32)(s - linestart) + 1;
-                while (s < e && *s != '\n') {
-                    if (*s=='\\' && s+1<e && s[1]=='\n') { s++; line++; linestart = s+1; }
-                    s++;
+                for (char *from = s;;) {
+                    s = cp_find2(s, e, '\n', '\n');
+                    if (s == e || s == from || s[-1] != '\\') break;
+                    s++; line++; linestart = s;  // continued by a splice
                 }
                 cp_str text = cp_span(beg, s);
                 if (!(flags & CP_TF_BOL)) {
@@ -1277,6 +1917,7 @@ static cp_pptok *cp_lexfile(cp_lexstate *ls, cp_str src, i32 file)
                     if (*s == '\n') { line++; linestart = s+1; }
                 }
                 for (;;) {
+                    s = cp_find2(s, e, '*', '\n');
                     if (s >= e) break;
                     if (*s == '*') {
                         char *q = cp_skipsplices(s+1, e);
@@ -1338,23 +1979,20 @@ static cp_pptok *cp_lexfile(cp_lexstate *ls, cp_str src, i32 file)
                     }
                 }
                 while (q < e && *q != '\n') q++;
-                cp_pptok *lm = cp_new(m, 1, cp_pptok);
-                lm->kind = CP_PP_LINE;
-                lm->flags = CP_TF_BOL;
-                lm->line = line;
-                lm->col = (i32)(s - linestart) + 1;
-                lm->file = file;
-                lm->text = cp_span(s, q);
-                lm->lmline = (i32)n;
-                lm->lmfile = lmfile;
-                tail = tail->next = lm;
+                t->kind = CP_PP_LINE;
+                t->flags = CP_TF_BOL;
+                t->line = line;
+                t->col = (i32)(s - linestart) + 1;
+                t->file = file;
+                t->text = cp_span(s, q);
+                t->lmline = (i32)n;
+                t->lmfile = lmfile;
                 s = q;
                 doc.data = 0; doc.len = 0; docend = -1;
-                continue;
+                goto done;
             }
         }
 
-        cp_pptok *t = cp_new(m, 1, cp_pptok);
         t->line = line;
         t->col  = (i32)(s - linestart) + 1;
         t->file = file;
@@ -1364,26 +2002,26 @@ static cp_pptok *cp_lexfile(cp_lexstate *ls, cp_str src, i32 file)
         }
         doc.data = 0; doc.len = 0; docend = -1;
         flags = 0;
-        tail->next = t;
-        tail = t;
 
         if (s >= e) {
             t->kind = CP_EOF;
             t->text = cp_span(e, e);
-            return head.next;
+            flags = t->flags;  // the same again next time
+            goto done;
         }
 
         char *beg = s;
         u8 c = (u8)*s;
+        b32 maybenl = 0;  // a line splice may be in the token
         if (cp_isalpha(c) || c=='_' || c=='$' || c>=0x80 || (c=='\\' && s+1<e && (s[1]=='u' || s[1]=='U'))) {
             // identifier, possibly a string/char prefix
             for (;;) {
-                if (s < e && cp_isident((u8)*s)) {
-                    s++;
-                } else if (s+1 < e && *s=='\\' && (s[1]=='u' || s[1]=='U')) {
+                while (s < e && (cp_cclass[(u8)*s] & CP_CI)) s++;
+                if (s+1 < e && *s=='\\' && (s[1]=='u' || s[1]=='U')) {
                     s += 2;
                 } else if (s+1 < e && *s=='\\' && s[1]=='\n') {
                     s += 2;  // rare splice, lines counted below
+                    maybenl = 1;
                 } else {
                     break;
                 }
@@ -1443,6 +2081,7 @@ static cp_pptok *cp_lexfile(cp_lexstate *ls, cp_str src, i32 file)
                     s++;
                 } else if (d=='\\' && s+1<e && s[1]=='\n') {
                     s += 2;  // a splice inside the number, removed below
+                    maybenl = 1;
                 } else {
                     break;
                 }
@@ -1468,16 +2107,7 @@ static cp_pptok *cp_lexfile(cp_lexstate *ls, cp_str src, i32 file)
                 s++;
             }
         } else {
-            t->kind = CP_OTHER;
-            for (iz i = 0; i < cp_countof(cp_puncts); i++) {
-                cp_str p = cp_puncts[i].text;
-                if (e - s >= p.len && cp_equals(cp_span(s, s+p.len), p)) {
-                    // "<::" is not a digraph in C++, but it is in C
-                    t->kind = cp_puncts[i].kind;
-                    s += p.len;
-                    break;
-                }
-            }
+            t->kind = cp_punct(s, e, &s);
             if (t->kind == CP_OTHER) {
                 s++;
                 while (s < e && ((u8)*s & 0xc0) == 0x80) s++;  // whole UTF-8 seq
@@ -1485,7 +2115,8 @@ static cp_pptok *cp_lexfile(cp_lexstate *ls, cp_str src, i32 file)
         }
         t->text = cp_span(beg, s);
         b32 spliced = 0;
-        for (char *q = beg; q < s; q++) {
+        if (t->kind == CP_STRLIT || t->kind == CP_CHARLIT) maybenl = 1;
+        for (char *q = beg; maybenl && q < s; q++) {
             if (*q == '\n') {  // spliced lines inside the token
                 line++;
                 linestart = q + 1;
@@ -1504,7 +2135,29 @@ static cp_pptok *cp_lexfile(cp_lexstate *ls, cp_str src, i32 file)
             }
             t->text = cp_span(buf, buf+n);
         }
+        if (t->kind == CP_IDENT && ls->ids) t->id = cp_intern(ls->ids, t->text, m);
     }
+done:
+    lx->s = s;
+    lx->linestart = linestart;
+    lx->line = line;
+    lx->flags = flags;
+    lx->doc = doc;
+    lx->docend = docend;
+}
+
+// Lex a whole buffer into a linked list of tokens ending in CP_EOF.
+static cp_pptok *cp_lexfile(cp_lexstate *ls, cp_str src, i32 file)
+{
+    cp_lexer lx;
+    cp_lexinit(&lx, src, file);
+    cp_pptok head = {0};
+    cp_pptok *tail = &head;
+    do {
+        tail = tail->next = cp_new(ls->mem, 1, cp_pptok);
+        cp_lex(ls, &lx, tail);
+    } while (tail->kind != CP_EOF);
+    return head.next;
 }
 
 // ----------------------------------------------------------------------
@@ -1539,11 +2192,11 @@ static void cp_diag(cp_diags *d, b32 warning, i32 tok, i32 file, i32 line, i32 c
 // Preprocessor (Prosser's algorithm with hidesets, as in chibicc)
 
 
-typedef struct cp_ppmacro cp_ppmacro;
 struct cp_ppmacro {
     cp_macro    pub;
     cp_pptok   *body;
     i32         builtin;
+    cp_name   *id;
 };
 
 enum {
@@ -1573,13 +2226,38 @@ struct cp_listnode {
     void        *item;
 };
 
+// A file being read. Tokens are lexed from it one at a time, as the
+// preprocessor asks for them; skipped groups are never made into tokens.
+typedef struct cp_ppfile cp_ppfile;
+struct cp_ppfile {
+    cp_ppfile *up;        // the file that included it
+    cp_lexer   lx;
+    cp_pptok  *resume;    // pending tokens of the includer, read after it
+    b32        main;      // ends in CP_EOF, not a file end marker
+    i32        endline;   // the end marker's line: include depth it closes
+};
+
+// Include guard detection: "#ifndef X / #define X ... #endif" spanning
+// the whole file, followed token by token.
+typedef struct {
+    i32    state;  // CP_G_*
+    i32    depth;  // conditional nesting while scanning
+    b32    word;   // the next token is a directive's name
+    cp_str name;
+} cp_guardscan;
+
+enum {
+    CP_G_FIRST, CP_G_IFNDEF, CP_G_NAME, CP_G_HASH2, CP_G_DEFINE, CP_G_NAME2,
+    CP_G_SCAN, CP_G_AFTER, CP_G_YES, CP_G_NO,
+};
+
 typedef struct {
     cp_mem      *mem;
     cp_config   *cfg;
     cp_unit     *u;
     cp_diags    *diags;
     cp_map      *kw;
-    cp_map      *macros;   // name -> cp_ppmacro (val null when undefined)
+    cp_idtab     ids;      // every identifier; macros hang on them
     cp_map      *once;     // normalized paths not to enter again
     cp_map      *entered;  // normalized paths entered at least once
     i32         *oncefiles;  // files marked once, for the content check
@@ -1591,6 +2269,7 @@ typedef struct {
     cp_lexstate  ls;
     cp_file     *files;
     i32         *filedir;  // search directory index each file was found in
+    struct cp_guardof { i32 state; cp_str name; } *guardof;  // per file
     struct cp_linemap { i32 on, phys, line, file; } *lmap;  // per file:
     i32          caplmap;  // after physical line phys, line numbers run
                            // from line in file (the last #line applied)
@@ -1604,9 +2283,18 @@ typedef struct {
     b32          inif;     // expanding a #if line
     b32          nopp;     // input already preprocessed (cp_config.nopp)
     b32          noinclude;  // reading predefs for preprocessed input
+    // input: pending tokens (pushed back, or macro expansions to be
+    // rescanned) come first, then the innermost file. In list mode only
+    // pending is read, an EOF-terminated list whose EOF is never consumed.
+    cp_pptok    *pending;
+    cp_ppfile   *in;
+    b32          listmode;
+    cp_pptok    *freetoks;  // recycled token nodes
     // output
-    cp_pptok    *outhead, *outtail;
-    i32          nout;
+    cp_token    *otoks;
+    cp_name    **onames;  // per output token: its interned name
+    i32          nout, capout;
+    i32         *badquotes; i32 nbadquotes, capbadquotes;  // token indices
     cp_listnode *pragmas, **pragmatail; i32 npragmas;
     cp_listnode *includes, **includetail; i32 nincludes;
     cp_listnode *skips, **skiptail; i32 nskips;
@@ -1632,8 +2320,11 @@ static void cp_listpush(cp_mem *m, cp_listnode ***tail, i32 *count, void *item)
 static cp_str cp_lonecr(cp_mem *perm, cp_str src)
 {
     char *buf = 0;
+    char *e = src.data + src.len;
     for (iz i = 0; i < src.len; i++) {
-        if (src.data[i] != '\r' || (i+1 < src.len && src.data[i+1] == '\n')) continue;
+        i = cp_find2(src.data+i, e, '\r', '\r') - src.data;
+        if (i == src.len) break;
+        if (i+1 < src.len && src.data[i+1] == '\n') continue;
         if (!buf) {
             buf = cp_new(perm, src.len, char);
             cp_memcpy(buf, src.data, src.len);
@@ -1679,11 +2370,13 @@ static i32 cp_addfile(cp_pp *pp, cp_str path, cp_str src, i32 dir, b32 sys)
         i32 cap = pp->capfiles ? pp->capfiles*2 : 16;
         cp_file *f = cp_new(pp->mem, cap, cp_file);
         i32 *d = cp_new(pp->mem, cap, i32);
+        struct cp_guardof *g = cp_new(pp->mem, cap, struct cp_guardof);
         if (pp->nfiles) {
             cp_memcpy(f, pp->files, pp->nfiles*(iz)sizeof(*f));
             cp_memcpy(d, pp->filedir, pp->nfiles*(iz)sizeof(*d));
+            cp_memcpy(g, pp->guardof, pp->nfiles*(iz)sizeof(*g));
         }
-        pp->files = f; pp->filedir = d; pp->capfiles = cap;
+        pp->files = f; pp->filedir = d; pp->guardof = g; pp->capfiles = cap;
     }
     i32 i = pp->nfiles++;
     pp->files[i].path = path;
@@ -1801,19 +2494,170 @@ static cp_pptok *cp_copyline(cp_pp *pp, cp_pptok **rest, cp_pptok *t)
     return head.next;
 }
 
+// --- input
+
+static cp_pptok *cp_tokalloc(cp_pp *pp)
+{
+    cp_pptok *t = pp->freetoks;
+    if (!t) return cp_new(pp->mem, 1, cp_pptok);
+    pp->freetoks = t->next;
+    cp_pptok zero = {0};
+    *t = zero;
+    return t;
+}
+
+// t is no longer referenced anywhere: reuse it.
+static void cp_tokfree(cp_pp *pp, cp_pptok *t)
+{
+    t->next = pp->freetoks;
+    pp->freetoks = t;
+}
+
+// Follow include guard detection over the next token of a file.
+static void cp_guardstep(cp_guardscan *g, cp_pptok *t)
+{
+    b32 bol = (t->flags & CP_TF_BOL) != 0;
+    switch (g->state) {
+    case CP_G_FIRST:
+        g->state = t->kind == CP_HASH ? CP_G_IFNDEF : CP_G_NO;
+        break;
+    case CP_G_IFNDEF:
+        g->state = cp_equals(t->text, S("ifndef")) ? CP_G_NAME : CP_G_NO;
+        break;
+    case CP_G_NAME:
+        g->state = t->kind == CP_IDENT ? CP_G_HASH2 : CP_G_NO;
+        g->name = t->text;
+        break;
+    case CP_G_HASH2:
+        g->state = t->kind == CP_HASH && bol ? CP_G_DEFINE : CP_G_NO;
+        break;
+    case CP_G_DEFINE:
+        g->state = cp_equals(t->text, S("define")) ? CP_G_NAME2 : CP_G_NO;
+        break;
+    case CP_G_NAME2:
+        g->state = cp_equals(t->text, g->name) ? CP_G_SCAN : CP_G_NO;
+        g->depth = 1;  // the #ifndef
+        break;
+    case CP_G_SCAN:
+        if (g->word) {
+            cp_str w = t->text;
+            g->word = 0;
+            if (cp_equals(w, S("if")) || cp_equals(w, S("ifdef")) || cp_equals(w, S("ifndef"))) {
+                g->depth++;
+            } else if (g->depth == 1 && (cp_equals(w, S("else")) || cp_startswith(w, S("elif")))) {
+                g->state = CP_G_NO;  // gcc's limits.h re-enters for its #else branch
+            } else if (cp_equals(w, S("endif")) && --g->depth == 0) {
+                g->state = bol ? CP_G_NO : CP_G_AFTER;
+            }
+        }
+        if (g->state == CP_G_SCAN && t->kind == CP_HASH && bol) g->word = 1;
+        if (t->kind == CP_EOF) g->state = CP_G_NO;
+        break;
+    case CP_G_AFTER:
+        // the first token after the #endif line must end the file
+        if (bol || t->kind == CP_EOF) g->state = t->kind == CP_EOF ? CP_G_YES : CP_G_NO;
+        break;
+    }
+}
+
+// The include guard of a file, or a null string. Its tokens are lexed
+// (and dropped) to know, once per file.
+static cp_str cp_fileguard(cp_pp *pp, i32 file)
+{
+    if (pp->guardof[file].state) return pp->guardof[file].name;
+    cp_lexstate ls = {0};  // no comments kept, no line markers
+    ls.mem = pp->mem;
+    cp_lexer lx;
+    cp_lexinit(&lx, pp->files[file].src, file);
+    cp_guardscan g = {0};
+    while (g.state < CP_G_YES) {
+        cp_pptok t = {0};
+        cp_lex(&ls, &lx, &t);
+        cp_guardstep(&g, &t);
+    }
+    if (g.state != CP_G_YES) g.name = (cp_str){0, 0};
+    pp->guardof[file].state = 1;
+    pp->guardof[file].name = g.name;
+    return g.name;
+}
+
+// Lex the next token of the innermost file into *t (zeroed). An included
+// file ends in a file end marker, and its includer is read again.
+static void cp_lexinto(cp_pp *pp, cp_pptok *t)
+{
+    cp_ppfile *f = pp->in;
+    cp_lex(&pp->ls, &f->lx, t);
+    if (t->kind == CP_EOF && !f->main) {
+        t->kind = CP_PP_FILEEND;
+        t->flags = CP_TF_BOL;
+        t->line = f->endline;
+        pp->in = f->up;
+        pp->pending = f->resume;
+    }
+}
+
+// The next input token, consumed (except the EOF ending list mode).
+static cp_pptok *cp_pull(cp_pp *pp)
+{
+    cp_pptok *t = pp->pending;
+    if (t) {
+        if (t->kind != CP_EOF || !pp->listmode) pp->pending = t->next;
+        return t;
+    }
+    t = cp_tokalloc(pp);
+    cp_lexinto(pp, t);
+    return t;
+}
+
+// Like cp_pull, but a token lexed from the file goes into *tmp.
+static cp_pptok *cp_pullraw(cp_pp *pp, cp_pptok *tmp)
+{
+    if (pp->pending) return cp_pull(pp);
+    cp_pptok zero = {0};
+    *tmp = zero;
+    cp_lexinto(pp, tmp);
+    return tmp;
+}
+
+// Put t back to be read next.
+static void cp_unpull(cp_pp *pp, cp_pptok *t)
+{
+    if (t == pp->pending) return;  // the EOF of list mode, never taken
+    t->next = pp->pending;
+    pp->pending = t;
+}
+
+// Read the list from head to tail next.
+static void cp_unpulllist(cp_pp *pp, cp_pptok *head, cp_pptok *tail)
+{
+    if (!head) return;
+    tail->next = pp->pending;
+    pp->pending = head;
+}
+
+// Read the tokens of an EOF-terminated list next.
+static void cp_pushlist(cp_pp *pp, cp_pptok *t)
+{
+    if (!t || t->kind == CP_EOF) return;
+    cp_pptok *tail = t;
+    while (tail->next && tail->next->kind != CP_EOF) tail = tail->next;
+    tail->next = pp->pending;
+    pp->pending = t;
+}
+
 // --- hidesets
 
-static cp_hideset *cp_hsnew(cp_pp *pp, cp_str name)
+static cp_hideset *cp_hsnew(cp_pp *pp, cp_name *id)
 {
     cp_hideset *h = cp_new(pp->mem, 1, cp_hideset);
-    h->name = name;
+    h->id = id;
     return h;
 }
 
-static b32 cp_hscontains(cp_hideset *h, cp_str name)
+static b32 cp_hscontains(cp_hideset *h, cp_name *id)
 {
     for (; h; h = h->next) {
-        if (cp_equals(h->name, name)) return 1;
+        if (h->id == id) return 1;
     }
     return 0;
 }
@@ -1823,7 +2667,7 @@ static cp_hideset *cp_hsunion(cp_pp *pp, cp_hideset *a, cp_hideset *b)
     cp_hideset head = {0};
     cp_hideset *tail = &head;
     for (; a; a = a->next) {
-        tail = tail->next = cp_hsnew(pp, a->name);
+        tail = tail->next = cp_hsnew(pp, a->id);
     }
     tail->next = b;
     return head.next;
@@ -1834,42 +2678,29 @@ static cp_hideset *cp_hsintersect(cp_pp *pp, cp_hideset *a, cp_hideset *b)
     cp_hideset head = {0};
     cp_hideset *tail = &head;
     for (; a; a = a->next) {
-        if (cp_hscontains(b, a->name)) {
-            tail = tail->next = cp_hsnew(pp, a->name);
+        if (cp_hscontains(b, a->id)) {
+            tail = tail->next = cp_hsnew(pp, a->id);
         }
     }
     return head.next;
 }
 
-static cp_pptok *cp_addhideset(cp_pp *pp, cp_pptok *t, cp_hideset *hs)
+static cp_name *cp_ppid(cp_pp *pp, cp_str name)
 {
-    cp_pptok head = {0};
-    cp_pptok *tail = &head;
-    for (; t; t = t->next) {
-        cp_pptok *c = cp_copytok(pp, t);
-        c->hs = cp_hsunion(pp, c->hs, hs);
-        tail = tail->next = c;
-    }
-    return head.next;
-}
-
-// Append list a (EOF-terminated, EOF dropped) before b.
-static cp_pptok *cp_append(cp_pp *pp, cp_pptok *a, cp_pptok *b)
-{
-    if (!a || a->kind == CP_EOF) return b;
-    cp_pptok head = {0};
-    cp_pptok *tail = &head;
-    for (; a && a->kind != CP_EOF; a = a->next) {
-        tail = tail->next = cp_copytok(pp, a);
-    }
-    tail->next = b;
-    return head.next;
+    return cp_intern(&pp->ids, name, pp->mem);
 }
 
 static cp_ppmacro *cp_findmacro(cp_pp *pp, cp_str name)
 {
-    cp_map *m = cp_upsert(&pp->macros, name, 0);
-    return m ? (cp_ppmacro *)m->val : 0;
+    cp_name *id = cp_intern(&pp->ids, name, 0);
+    return id ? id->macro : 0;
+}
+
+// The macro an identifier token names, or null.
+static cp_ppmacro *cp_tokmacro(cp_pp *pp, cp_pptok *t)
+{
+    if (!t->id) t->id = cp_ppid(pp, t->text);
+    return t->id->macro;
 }
 
 // --- macro definitions
@@ -1894,15 +2725,16 @@ static cp_token *cp_totokens(cp_pp *pp, cp_pptok *t, i32 *n)
 
 static cp_ppmacro *cp_define(cp_pp *pp, cp_str name, i32 file, i32 line)
 {
-    cp_map *slot = cp_upsert(&pp->macros, name, pp->mem);
-    cp_ppmacro *old = (cp_ppmacro *)slot->val;
+    cp_name *id = cp_ppid(pp, name);
+    cp_ppmacro *old = id->macro;
     if (old) old->pub.flags |= CP_MF_UNDEF;
     cp_ppmacro *m = cp_new(pp->mem, 1, cp_ppmacro);
     m->pub.name = name;
     m->pub.file = file;
     m->pub.line = line;
+    m->id = id;
     if (pp->predefs) m->pub.flags |= CP_MF_PREDEF;
-    slot->val = m;
+    id->macro = m;
     if (pp->mtail) pp->mtail->next = &m->pub; else pp->mhead = &m->pub;
     pp->mtail = &m->pub;
     return m;
@@ -1919,8 +2751,7 @@ static void cp_defbuiltin(cp_pp *pp, char *name, i32 kind)
 static cp_pptok *cp_baddefine(cp_pp *pp, cp_ppmacro *m, cp_pptok *t, char *msg)
 {
     cp_pperror(pp, t, 0, cp_cstr(msg));
-    cp_map *slot = cp_upsert(&pp->macros, m->pub.name, 0);
-    if (slot && slot->val == m) slot->val = 0;
+    if (m->id->macro == m) m->id->macro = 0;
     m->pub.flags |= CP_MF_UNDEF;
     m->body = cp_neweof(pp, t);
     return cp_skipline(t);
@@ -1983,8 +2814,9 @@ typedef struct {
     b32       done;
 } cp_macroarg;
 
-static b32 cp_expand(cp_pp *pp, cp_pptok **rest, cp_pptok *tok);
+static b32 cp_expand(cp_pp *pp, cp_pptok *tok);
 static cp_pptok *cp_directive(cp_pp *pp, cp_pptok *hash);
+static void cp_dodirective(cp_pp *pp, cp_pptok *hash);
 
 // Fully macro-expand an EOF-terminated list in isolation.
 static cp_pptok *cp_expandlist(cp_pp *pp, cp_pptok *t)
@@ -1992,21 +2824,28 @@ static cp_pptok *cp_expandlist(cp_pp *pp, cp_pptok *t)
     cp_pptok head = {0};
     cp_pptok *tail = &head;
     cp_pptok *prev = 0;  // token before tail
+    cp_pptok *savepending = pp->pending;
+    b32 savelistmode = pp->listmode;
+    pp->pending = t;
+    pp->listmode = 1;
     pp->inargs++;
-    while (t->kind != CP_EOF) {
+    for (;;) {
+        t = cp_pull(pp);
+        if (t->kind == CP_EOF) break;
         // In #if, the operand of a "defined" that a macro produced is not
         // expanded (GCC), as in mingw's (!defined(X)) && defined (Y)
         b32 operand = pp->inif && t->kind == CP_IDENT && tail != &head &&
                       ((tail->kind == CP_IDENT && cp_equals(tail->text, S("defined"))) ||
                        (tail->kind == CP_LPAREN && prev && prev->kind == CP_IDENT &&
                         cp_equals(prev->text, S("defined"))));
-        if (!operand && cp_expand(pp, &t, t)) continue;
+        if (!operand && cp_expand(pp, t)) continue;
         prev = tail;
         tail = tail->next = cp_copytok(pp, t);
-        t = t->next;
     }
     tail->next = t;
     pp->inargs--;
+    pp->pending = savepending;
+    pp->listmode = savelistmode;
     return head.next;
 }
 
@@ -2048,6 +2887,7 @@ static cp_pptok *cp_lexstring(cp_pp *pp, cp_str s, cp_pptok *at)
 {
     cp_lexstate ls = {0};
     ls.mem = pp->mem;
+    ls.ids = &pp->ids;
     cp_pptok *t = cp_lexfile(&ls, s, at->file);
     for (cp_pptok *p = t; p; p = p->next) {
         p->line = at->line;
@@ -2242,9 +3082,13 @@ static cp_pptok *cp_subst(cp_pp *pp, cp_ppmacro *m, cp_pptok *body, cp_macroarg 
     return head.next;
 }
 
-// Read macro arguments starting after "(". Returns the closing paren via
-// *close, or null when the argument list is unterminated.
-static cp_macroarg *cp_readargs(cp_pp *pp, cp_ppmacro *m, cp_pptok *t, cp_pptok **close, i32 *nargs)
+// Read macro arguments after "(". Returns the closing paren via *close,
+// or null when the argument list is unterminated. The tokens taken from
+// the input, other than directives done on the way, are chained from
+// *taken, to be put back when it fails (not in list mode, where the list
+// must stay as it is: the caller puts back the position).
+static cp_macroarg *cp_readargs(cp_pp *pp, cp_ppmacro *m, cp_pptok **close, i32 *nargs,
+                                cp_pptok **taken, cp_pptok **takentail)
 {
     i32 nparams = m->pub.nparams;
     b32 va = (m->pub.flags & CP_MF_VARIADIC) != 0;
@@ -2253,14 +3097,24 @@ static cp_macroarg *cp_readargs(cp_pp *pp, cp_ppmacro *m, cp_pptok *t, cp_pptok 
     i32 n = 0;
     cp_pptok head = {0};
     cp_pptok *tail = &head;
+    cp_pptok *thead = 0, **ttail = &thead, *tlast = 0;
     i32 depth = 0;
+    cp_pptok *t;
     for (;;) {
-        if (t->kind == CP_EOF || t->kind == CP_PP_FILEEND) {
-            return 0;
-        }
+        t = cp_pull(pp);
         if (t->kind == CP_HASH && (t->flags & CP_TF_BOL) && !t->macro && !pp->inargs) {
-            t = cp_directive(pp, t);
+            cp_dodirective(pp, t);
             continue;
+        }
+        if (!pp->listmode) {
+            *ttail = tlast = t;
+            ttail = &t->next;
+            *ttail = 0;
+        }
+        if (t->kind == CP_EOF || t->kind == CP_PP_FILEEND) {
+            *taken = thead;
+            *takentail = tlast;
+            return 0;
         }
         b32 last = n == nparams-1 && va;
         if (depth == 0 && (t->kind == CP_RPAREN || (t->kind == CP_COMMA && !last))) {
@@ -2270,7 +3124,6 @@ static cp_macroarg *cp_readargs(cp_pp *pp, cp_ppmacro *m, cp_pptok *t, cp_pptok 
             head.next = 0;
             tail = &head;
             if (t->kind == CP_RPAREN) break;
-            t = t->next;
             continue;
         }
         if (t->kind == CP_LPAREN) depth++;
@@ -2278,9 +3131,10 @@ static cp_macroarg *cp_readargs(cp_pp *pp, cp_ppmacro *m, cp_pptok *t, cp_pptok 
         cp_pptok *c = cp_copytok(pp, t);
         if (head.next == 0) c->flags &= ~CP_TF_BOL;
         tail = tail->next = c;
-        t = t->next;
     }
     *close = t;
+    *taken = thead;
+    *takentail = tlast;
     if (nparams == 0 && n == 1 && args[0].raw->kind == CP_EOF) {
         n = 0;
     }
@@ -2353,6 +3207,7 @@ static void cp_markorigin(cp_pp *pp, cp_pptok *list, cp_pptok *name, cp_ppmacro 
         e->file = name->file;
         e->line = name->line;
         e->col  = name->col;
+        e->at   = name->text.data;
         e->tok = e->endtok = -1;
         if (pp->nexps == pp->capexp) {
             i32 cap = pp->capexp ? pp->capexp*2 : 256;
@@ -2441,12 +3296,14 @@ static cp_str cp_datestr(cp_pp *pp, i32 kind)
     return cp_span(r, r+n);
 }
 
-static b32 cp_expand(cp_pp *pp, cp_pptok **rest, cp_pptok *tok)
+// Expand the macro named by tok, just taken from the input: the
+// expansion is read next. False when tok is not a macro to expand here.
+static b32 cp_expand(cp_pp *pp, cp_pptok *tok)
 {
     if (tok->kind != CP_IDENT || tok->noexpand) return 0;
-    cp_ppmacro *m = cp_findmacro(pp, tok->text);
+    cp_ppmacro *m = cp_tokmacro(pp, tok);
     if (!m) return 0;
-    if (cp_hscontains(tok->hs, tok->text)) {
+    if (cp_hscontains(tok->hs, tok->id)) {
         tok->noexpand = 1;
         return 0;
     }
@@ -2485,36 +3342,55 @@ static b32 cp_expand(cp_pp *pp, cp_pptok **rest, cp_pptok *tok)
         t->next = 0;
         t->noexpand = 1;
         cp_markorigin(pp, t, tok, m);
-        t->next = tok->next;
-        *rest = t;
+        cp_unpull(pp, t);
         return 1;
     }
 
     if (!(m->pub.flags & CP_MF_FUNCTION)) {
-        cp_hideset *hs = cp_hsunion(pp, tok->hs, cp_hsnew(pp, m->pub.name));
-        cp_pptok *body = cp_addhideset(pp, m->body, hs);
-        cp_markorigin(pp, body, tok, m);
-        *rest = cp_append(pp, body, tok->next);
+        cp_hideset *hs = cp_hsunion(pp, tok->hs, cp_hsnew(pp, m->id));
+        cp_pptok head = {0};
+        cp_pptok *tail = &head;
+        for (cp_pptok *b = m->body; b->kind != CP_EOF; b = b->next) {
+            cp_pptok *c = cp_copytok(pp, b);
+            c->hs = cp_hsunion(pp, c->hs, hs);
+            tail = tail->next = c;
+        }
+        cp_markorigin(pp, head.next, tok, m);
+        cp_unpulllist(pp, head.next, tail);
         return 1;
     }
 
     // Function-like: needs "(" next, possibly on a later line.
-    cp_pptok *lp = tok->next;
-    if (lp->kind != CP_LPAREN) return 0;
-    cp_pptok *close;
+    cp_pptok *at = pp->pending;
+    cp_pptok *lp = cp_pull(pp);
+    if (lp->kind != CP_LPAREN) {
+        cp_unpull(pp, lp);
+        return 0;
+    }
+    cp_pptok *close, *taken, *takentail;
     i32 nargs;
-    cp_macroarg *args = cp_readargs(pp, m, lp->next, &close, &nargs);
+    cp_macroarg *args = cp_readargs(pp, m, &close, &nargs, &taken, &takentail);
     if (!args) {
         cp_pperror(pp, tok, 0, cp_msg2(pp, "unterminated call to macro ", m->pub.name));
         tok->noexpand = 1;
+        if (pp->listmode) {
+            pp->pending = at;
+        } else {
+            cp_unpulllist(pp, taken, takentail);
+            cp_unpull(pp, lp);
+        }
         return 0;
     }
     cp_hideset *hs = cp_hsintersect(pp, tok->hs, close->hs);
-    hs = cp_hsunion(pp, hs, cp_hsnew(pp, m->pub.name));
+    hs = cp_hsunion(pp, hs, cp_hsnew(pp, m->id));
     cp_pptok *body = cp_subst(pp, m, m->body, args, nargs);
-    body = cp_addhideset(pp, body, hs);
+    cp_pptok *tail = 0;
+    for (cp_pptok *c = body; c->kind != CP_EOF; c = c->next) {
+        c->hs = cp_hsunion(pp, c->hs, hs);
+        tail = c;
+    }
     cp_markorigin(pp, body, tok, m);
-    *rest = cp_append(pp, body, close->next);
+    if (tail) cp_unpulllist(pp, body, tail);
     return 1;
 }
 
@@ -2925,6 +3801,25 @@ static void cp_doassert(cp_pp *pp, cp_pptok *t, b32 un)
 
 // Add the dialect keywords for the compiler: the embedded ones unless it
 // is GCC-like, and SDCC's words that elsewhere are names for SDCC.
+// Before C23 its new keywords are ordinary identifiers (git has a
+// struct thread_local); the headers define macros for the old spellings.
+static void cp_c23kw(cp_pp *pp, cp_map **kw)
+{
+    static char *const words[] = {
+        "alignas", "alignof", "static_assert", "thread_local", "constexpr",
+        "typeof_unqual", "bool", "true", "false", "nullptr",
+    };
+    cp_ppmacro *m = cp_findmacro(pp, S("__STDC_VERSION__"));   // none in C89
+    i64 v = 0;
+    cp_str t = m && m->body ? m->body->text : (cp_str){0, 0};
+    for (iz i = 0; i < t.len && cp_isdigit((u8)t.data[i]) && v < (i64)1 << 40; i++) v = v*10 + (t.data[i] - '0');
+    if (v >= 202311) return;
+    for (iz i = 0; i < cp_countof(words); i++) {
+        cp_map *k = cp_upsert(kw, cp_cstr(words[i]), 0);
+        if (k) k->ival = CP_IDENT;
+    }
+}
+
 static void cp_sdcckw(cp_pp *pp, cp_map **kw)
 {
     if (!cp_findmacro(pp, S("__GNUC__"))) {
@@ -3128,58 +4023,25 @@ static b32 cp_findinclude(cp_pp *pp, cp_str name, b32 angled, i32 curfile, b32 n
     return 0;
 }
 
-// Detect "#ifndef X / #define X ... #endif" spanning the whole file.
-static cp_str cp_detectguard(cp_pptok *t)
-{
-    cp_str none = {0};
-    if (t->kind != CP_HASH || !cp_equals(t->next->text, S("ifndef"))) return none;
-    cp_pptok *name = t->next->next;
-    if (name->kind != CP_IDENT) return none;
-    cp_pptok *d = name->next;
-    if (d->kind != CP_HASH || !(d->flags & CP_TF_BOL) || !cp_equals(d->next->text, S("define")) ||
-        !cp_equals(d->next->next->text, name->text)) {
-        return none;
-    }
-    i32 depth = 0;
-    for (cp_pptok *p = t; p->kind != CP_EOF; p = p->next) {
-        if (p->kind != CP_HASH || !(p->flags & CP_TF_BOL)) continue;
-        cp_str w = p->next->text;
-        if (cp_equals(w, S("if")) || cp_equals(w, S("ifdef")) || cp_equals(w, S("ifndef"))) {
-            depth++;
-        } else if (depth == 1 && (cp_equals(w, S("else")) || cp_startswith(w, S("elif")))) {
-            return none;  // gcc's limits.h re-enters for its #else branch
-        } else if (cp_equals(w, S("endif"))) {
-            if (--depth == 0) {
-                cp_pptok *after = cp_skipline(p->next);
-                return after->kind == CP_EOF ? name->text : none;
-            }
-        }
-    }
-    return none;
-}
-
+// Start reading a file. The tokens already pending come after it.
 static cp_pptok *cp_enterfile(cp_pp *pp, i32 file, cp_pptok *rest)
 {
-    cp_pptok *t = cp_lexfile(&pp->ls, pp->files[file].src, file);
-    cp_str guard = cp_detectguard(t);
+    cp_ppfile *f = cp_new(pp->mem, 1, cp_ppfile);
+    cp_lexinit(&f->lx, pp->files[file].src, file);
+    f->up = pp->in;
+    f->resume = pp->pending;
+    f->endline = pp->depth + 1;  // include depth the end marker closes
+    cp_str guard = cp_fileguard(pp, file);
     if (guard.len) {
         cp_map *g = cp_upsert(&pp->guards, pp->files[file].path, pp->mem);
         cp_str *gs = cp_new(pp->mem, 1, cp_str);
         *gs = guard;
         g->val = gs;
     }
-    // replace EOF with a file-end marker
-    cp_pptok head = {0};
-    head.next = t;
-    cp_pptok *p = &head;
-    while (p->next->kind != CP_EOF) p = p->next;
-    cp_pptok *end = p->next;
-    end->kind = CP_PP_FILEEND;
-    end->flags = CP_TF_BOL;
-    end->line = pp->depth + 1;  // include depth this marker closes
-    end->next = rest;
+    pp->pending = 0;
+    pp->in = f;
     pp->depth++;
-    return head.next;
+    return rest;
 }
 
 // A path with "./" and "dir/../" steps removed, so that one file reached
@@ -3307,34 +4169,61 @@ static cp_pptok *cp_doinclude(cp_pp *pp, cp_pptok *hash, cp_pptok *t, b32 next, 
 
 // --- conditionals
 
-// Skip a false group. Returns the "#" of the directive that ends it.
-static cp_pptok *cp_skipcond(cp_pp *pp, cp_pptok *t, i32 begline)
+// Skip a false group, which starts at the next input token. The "#" of
+// the directive that ends it is read next. Skipped tokens are lexed but
+// never kept. Returns rest.
+static cp_pptok *cp_skipcond(cp_pp *pp, cp_pptok *rest, i32 begline)
 {
+    cp_pptok tmp[2];
+    i32 cur = 0;
     i32 depth = 0;
+    cp_idtab *ids = pp->ls.ids;
+    pp->ls.ids = 0;  // names are not needed here
+    cp_pptok *t = cp_pullraw(pp, &tmp[cur]);
     i32 file = t->file;
-    cp_pptok *last = t;
+    i32 lastline = t->line;  // of the token before t
+    cp_pptok *word = 0;      // the directive name after a "#" that ends it
     while (t->kind != CP_EOF && t->kind != CP_PP_FILEEND) {
         if (t->kind == CP_HASH && (t->flags & CP_TF_BOL)) {
-            cp_str w = t->next->text;
-            if (cp_equals(w, S("if")) || cp_equals(w, S("ifdef")) || cp_equals(w, S("ifndef"))) {
+            cp_pptok *w = cp_pullraw(pp, &tmp[1-cur]);
+            cp_str n = w->text;
+            b32 stop = 0;
+            if (cp_equals(n, S("if")) || cp_equals(n, S("ifdef")) || cp_equals(n, S("ifndef"))) {
                 depth++;
-            } else if (cp_equals(w, S("endif"))) {
-                if (depth-- == 0) break;
-            } else if (depth == 0 && (cp_equals(w, S("elif")) || cp_equals(w, S("else")) ||
-                       cp_equals(w, S("elifdef")) || cp_equals(w, S("elifndef")))) {
+            } else if (cp_equals(n, S("endif"))) {
+                stop = depth-- == 0;
+            } else if (depth == 0 && (cp_equals(n, S("elif")) || cp_equals(n, S("else")) ||
+                       cp_equals(n, S("elifdef")) || cp_equals(n, S("elifndef")))) {
+                stop = 1;
+            }
+            if (stop) {
+                word = w;
                 break;
             }
+            lastline = t->line;
+            t = w;
+            cur = 1 - cur;
+            continue;
         }
-        last = t;
-        t = t->next;
+        lastline = t->line;
+        cur = 1 - cur;
+        t = cp_pullraw(pp, &tmp[cur]);
     }
+    pp->ls.ids = ids;
     cp_skip *sk = cp_new(pp->mem, 1, cp_skip);
     sk->file = file;
     sk->beg = begline;
-    sk->end = t->kind == CP_HASH ? t->line - 1 : last->line;
+    sk->end = t->kind == CP_HASH ? t->line - 1 : lastline;
     if (sk->end < sk->beg) sk->end = sk->beg;
     cp_listpush(pp->mem, &pp->skiptail, &pp->nskips, sk);
-    return t;
+    // back to the input: the directive's name, then its "#"
+    if (word) {
+        if (word == &tmp[0] || word == &tmp[1]) word = cp_copytok(pp, word);
+        cp_unpull(pp, word);
+    }
+    if (t == &tmp[0] || t == &tmp[1]) t = cp_copytok(pp, t);
+    cp_unpull(pp, t);
+    return rest;
 }
 
 static cp_cond *cp_pushcond(cp_pp *pp, cp_pptok *at, b32 included)
@@ -3492,10 +4381,10 @@ static cp_pptok *cp_directive(cp_pp *pp, cp_pptok *hash)
     }
     if (cp_equals(w, S("undef"))) {
         if (arg->kind == CP_IDENT && !cp_atbol(arg)) {
-            cp_map *m = cp_upsert(&pp->macros, arg->text, 0);
-            if (m && m->val) {
-                ((cp_ppmacro *)m->val)->pub.flags |= CP_MF_UNDEF;
-                m->val = 0;
+            cp_name *id = cp_tokmacro(pp, arg) ? arg->id : 0;
+            if (id) {
+                id->macro->pub.flags |= CP_MF_UNDEF;
+                id->macro = 0;
             }
         } else {
             cp_pperror(pp, arg, 0, S("macro name must be an identifier"));
@@ -3586,8 +4475,7 @@ static cp_pptok *cp_directive(cp_pp *pp, cp_pptok *hash)
                 } else if (st->val) {
                     cp_macrostack *e = (cp_macrostack *)st->val;
                     st->val = e->next;
-                    cp_map *slot = cp_upsert(&pp->macros, name, pp->mem);
-                    slot->val = e->m;
+                    cp_ppid(pp, name)->macro = e->m;
                 }
             }
         }
@@ -3642,39 +4530,102 @@ static void cp_emit(cp_pp *pp, cp_pptok *t)
         cp_setline(pp, t);
         return;
     }
-    cp_pptok *c = cp_copytok(pp, t);
-    cp_mappos(pp, &c->file, &c->line);
-    if (pp->outtail) pp->outtail->next = c; else pp->outhead = c;
-    pp->outtail = c;
-    if (c->exp) {
-        cp_expansion *e = pp->exparr[c->exp-1];
+    if (pp->nout + 1 >= pp->capout) {  // room for the final EOF too
+        i32 cap = pp->capout ? pp->capout*2 : 4096;
+        // never zeroed: every field is set below
+        cp_token *n = (cp_token *)cp_allocraw(pp->mem, cap, (iz)sizeof(cp_token), (iz)cp_alignof(cp_token));
+        cp_name **nn = (cp_name **)cp_allocraw(pp->mem, cap, (iz)sizeof(cp_name *), (iz)cp_alignof(cp_name *));
+        if (pp->nout) {
+            cp_memcpy(n, pp->otoks, pp->nout*(iz)sizeof(cp_token));
+            cp_memcpy(nn, pp->onames, pp->nout*(iz)sizeof(cp_name *));
+        }
+        pp->otoks = n;
+        pp->onames = nn;
+        pp->capout = cap;
+    }
+    cp_token *d = &pp->otoks[pp->nout];
+    pp->onames[pp->nout] = t->kind == CP_IDENT ? t->id : 0;
+    d->text = t->text;
+    d->kind = t->kind;
+    d->flags = t->flags;
+    d->line = t->line;
+    d->col = t->col;
+    d->file = t->file;
+    d->exp = t->exp;
+    d->macro = t->macro;
+    d->doc = t->doc;
+    cp_mappos(pp, &d->file, &d->line);
+    if (t->exp) {
+        cp_expansion *e = pp->exparr[t->exp-1];
         if (e->tok < 0 || e->tok > pp->nout) e->tok = pp->nout;
         e->endtok = pp->nout + 1;
+    }
+    if (t->kind == CP_OTHER && t->text.len && (t->text.data[0] == '"' || t->text.data[0] == '\'')) {
+        if (pp->nbadquotes == pp->capbadquotes) {
+            i32 cap = pp->capbadquotes ? pp->capbadquotes*2 : 16;
+            i32 *n = cp_new(pp->mem, cap, i32);
+            if (pp->nbadquotes) cp_memcpy(n, pp->badquotes, pp->nbadquotes*(iz)sizeof(i32));
+            pp->badquotes = n;
+            pp->capbadquotes = cap;
+        }
+        pp->badquotes[pp->nbadquotes++] = pp->nout;
     }
     pp->nout++;
 }
 
-// Turn _Pragma("x") and __pragma(x) into pragma records.
-static b32 cp_pragmaop(cp_pp *pp, cp_pptok **rest, cp_pptok *t)
+// Take the tokens of a parenthesized group, "(" t already taken, up to
+// the matching ")" or an EOF, chained from *head in order. Returns the
+// last one.
+static cp_pptok *cp_takegroup(cp_pp *pp, cp_pptok *t, cp_pptok **tail)
 {
-    if (t->kind != CP_IDENT || t->next->kind != CP_LPAREN) return 0;
-    if (cp_equals(t->text, S("_Pragma"))) {
-        cp_pptok *s = t->next->next;
-        cp_pptok *after = s->next->next;
-        if (s->kind != CP_STRLIT || s->next->kind != CP_RPAREN) {
+    i32 depth = 1;
+    *tail = t;
+    for (;;) {
+        cp_pptok *u = cp_pull(pp);
+        if (u->kind == CP_EOF) return u;  // not chained
+        (*tail)->next = u;
+        *tail = u;
+        u->next = 0;
+        if (u->kind == CP_LPAREN) depth++;
+        if (u->kind == CP_RPAREN && --depth == 0) return u;
+    }
+}
+
+// Turn _Pragma("x") and __pragma(x) into pragma records. t was just taken
+// from the input; false (and nothing taken) if it is neither.
+static b32 cp_pragmaop(cp_pp *pp, cp_pptok *t)
+{
+    if (t->kind != CP_IDENT) return 0;
+    b32 pragma = cp_equals(t->text, S("_Pragma"));
+    if (!pragma && !cp_equals(t->text, S("__pragma"))) return 0;
+    cp_pptok *lp = cp_pull(pp);
+    if (lp->kind != CP_LPAREN) {
+        cp_unpull(pp, lp);
+        return 0;
+    }
+    cp_pptok *tail;
+    cp_pptok *close = cp_takegroup(pp, lp, &tail);
+    if (pragma) {
+        cp_pptok *s = lp->next;
+        if (!s || s->kind != CP_STRLIT || s->next != close || close->kind != CP_RPAREN) {
             // the operand may come out of a macro, as GCC allows:
             // _Pragma(STR(GCC diagnostic ignored "-Wx"))
-            cp_pptok *close;
-            after = cp_skipgroup(t->next, &close);
-            if (close->kind != CP_RPAREN) return 0;
-            cp_pptok head = {0};
-            cp_pptok *tail = &head;
-            for (cp_pptok *p = t->next->next; p != close; p = p->next) {
-                tail = tail->next = cp_copytok(pp, p);
+            s = 0;
+            if (close->kind == CP_RPAREN) {
+                cp_pptok head = {0};
+                cp_pptok *ct = &head;
+                for (cp_pptok *p = lp->next; p != close; p = p->next) {
+                    ct = ct->next = cp_copytok(pp, p);
+                }
+                ct->next = cp_neweof(pp, close);
+                s = cp_expandlist(pp, head.next);
+                if (s->kind != CP_STRLIT || s->next->kind != CP_EOF) s = 0;
             }
-            tail->next = cp_neweof(pp, close);
-            s = cp_expandlist(pp, head.next);
-            if (s->kind != CP_STRLIT || s->next->kind != CP_EOF) return 0;
+            if (!s) {  // not a pragma: read it all again
+                if (close->kind == CP_EOF) cp_unpull(pp, close);
+                cp_unpulllist(pp, lp, tail);
+                return 0;
+            }
         }
         // destringize: drop prefix and quotes, unescape \" and \\ .
         cp_str q = s->text;
@@ -3688,36 +4639,48 @@ static b32 cp_pragmaop(cp_pp *pp, cp_pptok **rest, cp_pptok *t)
             buf[n++] = body.data[j];
         }
         cp_addpragma(pp, t, cp_span(buf, buf+n), 0);
-        *rest = after;
         return 1;
     }
-    if (cp_equals(t->text, S("__pragma"))) {
-        cp_pptok *close;
-        cp_pptok *after = cp_skipgroup(t->next, &close);
-        iz len = 16;
-        for (cp_pptok *p = t; p != after; p = p->next) len += p->text.len + 1;
-        char *buf = cp_new(pp->mem, len, char);
-        iz n = 0;
-        for (cp_pptok *p = t; p != after && p->kind != CP_EOF; p = p->next) {
-            if (p->kind == CP_OTHER && p->text.len && (p->text.data[0] == '"' || p->text.data[0] == '\'')) {
-                // printed on one line, the stray quote would pair with
-                // a later one and swallow the code after it
-                cp_pperror(pp, p, 0, S("unterminated literal in __pragma"));
-            }
-            if (p != t && (p->flags & CP_TF_SPACE)) buf[n++] = ' ';
-            cp_memcpy(buf+n, p->text.data, p->text.len);
-            n += p->text.len;
+    // __pragma(x)
+    t->next = lp;
+    iz len = 16;
+    for (cp_pptok *p = t; p; p = p->next) len += p->text.len + 1;
+    char *buf = cp_new(pp->mem, len, char);
+    iz n = 0;
+    for (cp_pptok *p = t; p; p = p->next) {
+        if (p->kind == CP_OTHER && p->text.len && (p->text.data[0] == '"' || p->text.data[0] == '\'')) {
+            // printed on one line, the stray quote would pair with
+            // a later one and swallow the code after it
+            cp_pperror(pp, p, 0, S("unterminated literal in __pragma"));
         }
-        cp_addpragma(pp, t, cp_span(buf, buf+n), 1);
-        *rest = after;
-        return 1;
+        if (p != t && (p->flags & CP_TF_SPACE)) buf[n++] = ' ';
+        cp_memcpy(buf+n, p->text.data, p->text.len);
+        n += p->text.len;
     }
-    return 0;
+    cp_addpragma(pp, t, cp_span(buf, buf+n), 1);
+    if (close->kind == CP_EOF) cp_unpull(pp, close);
+    return 1;
 }
 
-static void cp_ppmain(cp_pp *pp, cp_pptok *t)
+// Do the directive whose "#" was just taken: read the rest of its line.
+static void cp_dodirective(cp_pp *pp, cp_pptok *hash)
+{
+    cp_pptok *tail = hash;
+    cp_pptok *u;
+    for (;;) {
+        u = cp_pull(pp);
+        if (cp_atbol(u)) break;
+        tail = tail->next = u;
+    }
+    cp_unpull(pp, u);
+    tail->next = cp_neweof(pp, u);
+    cp_pushlist(pp, cp_directive(pp, hash));  // what #embed makes
+}
+
+static void cp_ppmain(cp_pp *pp)
 {
     for (;;) {
+        cp_pptok *t = cp_pull(pp);
         if (t->kind == CP_EOF) break;
         if (t->kind == CP_PP_FILEEND) {
             i32 d = t->line;
@@ -3728,23 +4691,34 @@ static void cp_ppmain(cp_pp *pp, cp_pptok *t)
             }
             pp->depth = d - 1;
             if (pp->predefs && d == 1) pp->predefs = 0;
-            t = t->next;
             continue;
         }
         if (t->kind == CP_PP_LINE) {  // reached, so not in a skipped group
             cp_setline(pp, t);
-            t = t->next;
             continue;
         }
         if (t->kind == CP_HASH && (t->flags & CP_TF_BOL) && !t->macro) {
-            t = cp_directive(pp, t);
+            cp_dodirective(pp, t);
             continue;
         }
-        if (!pp->nopp && cp_expand(pp, &t, t)) continue;
-        if (cp_pragmaop(pp, &t, t)) continue;
+        if (!pp->nopp && cp_expand(pp, t)) continue;
+        if (cp_pragmaop(pp, t)) continue;
         cp_emit(pp, t);
-        t = t->next;
+        cp_tokfree(pp, t);
     }
+}
+
+// Preprocess one buffer to its end (the main file, or predefined macros).
+static void cp_pprun(cp_pp *pp, cp_str src, i32 file)
+{
+    cp_ppfile *f = cp_new(pp->mem, 1, cp_ppfile);
+    cp_lexinit(&f->lx, src, file);
+    f->main = 1;
+    pp->in = f;
+    pp->pending = 0;
+    cp_ppmain(pp);
+    pp->in = 0;
+    pp->pending = 0;
 }
 
 // ----------------------------------------------------------------------
@@ -3902,8 +4876,119 @@ static i64 cp_parsecharval(cp_str s, b32 *ok)
     return v;
 }
 
-// Parse a floating literal. Decimal digits are accumulated exactly while
-// they fit in 64 bits; this is correctly rounded for typical literals.
+// Exact decimal to binary conversion for literals the fast path cannot
+// round correctly: the digits as a big integer, times 10^d or divided by
+// 10^-d bit by bit, then rounded to nearest even from 64 bits and a
+// sticky bit.
+typedef struct { u32 d[256]; i32 n; } cp_big;   // little-endian limbs
+
+static void cp_bigmul(cp_big *a, u32 m, u32 add)
+{
+    u64 c = add;
+    for (i32 i = 0; i < a->n; i++) {
+        c += (u64)a->d[i] * m;
+        a->d[i] = (u32)c;
+        c >>= 32;
+    }
+    if (c && a->n < 256) a->d[a->n++] = (u32)c;
+}
+
+static i32 cp_bigbits(cp_big *a)
+{
+    while (a->n && !a->d[a->n-1]) a->n--;
+    if (!a->n) return 0;
+    i32 b = 32*(a->n-1);
+    for (u32 t = a->d[a->n-1]; t; t >>= 1) b++;
+    return b;
+}
+
+static u32 cp_bigbit(cp_big *a, i32 i) { return i >= 0 && i/32 < a->n ? (a->d[i/32] >> (i%32)) & 1 : 0; }
+
+static i32 cp_bigcmp(cp_big *a, cp_big *b)
+{
+    i32 n = a->n > b->n ? a->n : b->n;
+    for (i32 i = n-1; i >= 0; i--) {
+        u32 x = i < a->n ? a->d[i] : 0, y = i < b->n ? b->d[i] : 0;
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return 0;
+}
+
+static void cp_bigsub(cp_big *a, cp_big *b)   // a -= b, a >= b
+{
+    i64 c = 0;
+    for (i32 i = 0; i < a->n; i++) {
+        c += (i64)a->d[i] - (i64)(i < b->n ? b->d[i] : 0);
+        a->d[i] = (u32)c;
+        c = c < 0 ? -1 : 0;
+    }
+}
+
+// the top 64 bits of a (aligned to bit 63) and whether any bit below is set
+static u64 cp_bigtop(cp_big *a, i32 bits, b32 *sticky)
+{
+    u64 top = 0;
+    for (i32 i = 0; i < 64; i++) top = top << 1 | cp_bigbit(a, bits-1-i);
+    for (i32 i = 0; i < bits-64 && !*sticky; i++) *sticky = cp_bigbit(a, i);
+    return top;
+}
+
+// top * 2^e2 as a double, top normalized (bit 63 set), rounded to even
+static double cp_mkdouble(u64 top, b32 sticky, i32 e2)
+{
+    i32 e = e2 + 63, keep = 53;
+    if (e > 1023) return 1e308*10;
+    if (e < -1022) keep = 53 - (-1022 - e);   // subnormal
+    if (keep < 0) return 0;
+    u64 mant = keep ? top >> (64-keep) : 0;
+    u64 rest = keep ? top << keep : top;
+    b32 up = rest > (u64)1 << 63 || (rest == (u64)1 << 63 && (sticky || (mant & 1)));
+    if (!keep) up = top > (u64)1 << 63 || (top == (u64)1 << 63 && sticky);
+    mant += up;
+    union { u64 u; double d; } r;
+    if (keep < 53) {   // subnormal: rounding up to 2^52 is the smallest normal
+        r.u = mant;
+        return r.d;
+    }
+    if (mant >> 53) { mant >>= 1; e++; }
+    if (e > 1023) return 1e308*10;
+    r.u = (u64)(e + 1023) << 52 | (mant & (((u64)1 << 52) - 1));
+    return r.d;
+}
+
+static double cp_slowfloat(cp_big *m, b32 extra, i32 d, i32 ndig)
+{
+    if (!cp_bigbits(m)) return 0;
+    if (ndig + d > 310) return 1e308*10;
+    if (ndig + d < -324) return 0;
+    b32 sticky = extra;
+    if (d >= 0) {
+        for (; d > 0; d--) cp_bigmul(m, 10, 0);
+        i32 bits = cp_bigbits(m);
+        u64 top = cp_bigtop(m, bits, &sticky);
+        return cp_mkdouble(top, sticky, bits - 64);
+    }
+    cp_big den = {{1}, 1}, rem = {{0}, 0}, q = {{0}, 0};
+    for (; d < 0; d++) cp_bigmul(&den, 10, 0);
+    i32 s = 66 + cp_bigbits(&den) - cp_bigbits(m);
+    if (s < 0) s = 0;
+    for (i32 i = cp_bigbits(m) + s - 1; i >= 0; i--) {
+        if (!rem.n) rem.n = 1;
+        cp_bigmul(&rem, 2, cp_bigbit(m, i - s));
+        u32 bit = cp_bigcmp(&rem, &den) >= 0;
+        if (bit) cp_bigsub(&rem, &den);
+        if (!q.n) q.n = 1;
+        cp_bigmul(&q, 2, bit);
+    }
+    sticky |= cp_bigbits(&rem) != 0;
+    i32 bits = cp_bigbits(&q);
+    u64 top = cp_bigtop(&q, bits, &sticky);
+    return cp_mkdouble(top, sticky, bits - 64 - s);
+}
+
+// Parse a floating literal, correctly rounded: exactly with one operation
+// when the digits fit in 53 bits and the power of ten is at most 10^22,
+// else by big integers.
 static double cp_parsefloat(cp_str s)
 {
     char *p = s.data, *e = s.data + s.len;
@@ -3931,20 +5016,25 @@ static double cp_parsefloat(cp_str s)
         return m;
     }
     u64 mant = 0;
-    i32 exp = 0;
-    b32 dot = 0;
-    i32 digits = 0;
+    i32 exp = 0, digits = 0, ndig = 0;
+    b32 dot = 0, extra = 0;
+    cp_big m = {{0}, 0};
     for (; p < e; p++) {
         if (*p == '.') { dot = 1; continue; }
         if (*p == '\'') continue;
         if (!cp_isdigit((u8)*p)) break;
-        if (digits < 19) {
-            mant = mant*10 + (u64)(*p - '0');
-            if (mant) digits++;
+        u32 dv = (u32)(*p - '0');
+        if (!ndig && !dv) { if (dot) exp--; continue; }   // leading zeros
+        if (ndig < 800) {
+            if (!m.n) m.n = 1;
+            cp_bigmul(&m, 10, dv);
+            ndig++;
             if (dot) exp--;
-        } else if (!dot) {
-            exp++;
+        } else {
+            extra |= dv != 0;
+            if (!dot) exp++;
         }
+        if (digits < 19) { mant = mant*10 + dv; digits++; }
     }
     if (p < e && (*p|32) == 'e') {
         p++;
@@ -3953,32 +5043,72 @@ static double cp_parsefloat(cp_str s)
         for (; p < e && cp_isdigit((u8)*p); p++) x = x < 100000 ? x*10 + (*p - '0') : x;
         exp += sign*x;
     }
-    // Scale by exact powers of ten where possible.
+    if (!ndig) return 0;
     static const double pow10[] = {
         1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
         1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
     };
-    double v = (double)mant;
-    if (!mant) return 0;
-    if (exp >= 0) {
-        while (exp > 22) { v *= 1e22; exp -= 22; if (v > 1e308) return v*10; }
-        v *= pow10[exp];
-    } else {
-        exp = -exp;
-        while (exp > 22) { v /= 1e22; exp -= 22; if (v == 0) return 0; }
-        v /= pow10[exp];
+    if (ndig == digits && mant <= (u64)1 << 53 && exp >= -22 && exp <= 22) {
+        return exp >= 0 ? (double)mant * pow10[exp] : (double)mant / pow10[-exp];
     }
-    return v;
+    return cp_slowfloat(&m, extra, exp, ndig);
 }
 
 // ----------------------------------------------------------------------
 // Parser and semantic analysis
 
+// A scope's table: interned names to symbols, open addressing.
+typedef struct {
+    cp_name **keys;
+    void    **vals;
+    i32       cap, len;
+} cp_stab;
+
+// The value slot for k, or null if k is not in the table.
+static void **cp_sget(cp_stab *t, cp_name *k)
+{
+    if (!t->cap || !k) return 0;
+    u32 mask = (u32)t->cap - 1;
+    for (u32 i = (u32)k->hash & mask;; i = (i + 1) & mask) {
+        if (t->keys[i] == k) return &t->vals[i];
+        if (!t->keys[i]) return 0;
+    }
+}
+
+// The value slot for k, made (null) if new.
+static void **cp_sput(cp_mem *m, cp_stab *t, cp_name *k)
+{
+    void **v = cp_sget(t, k);
+    if (v) return v;
+    if (2*(t->len + 1) > t->cap) {
+        i32 cap = t->cap ? t->cap*2 : 8;
+        cp_name **keys = cp_new(m, cap, cp_name *);
+        void **vals = cp_new(m, cap, void *);
+        u32 mask = (u32)cap - 1;
+        for (i32 j = 0; j < t->cap; j++) {
+            if (!t->keys[j]) continue;
+            u32 i = (u32)t->keys[j]->hash & mask;
+            while (keys[i]) i = (i + 1) & mask;
+            keys[i] = t->keys[j];
+            vals[i] = t->vals[j];
+        }
+        t->keys = keys;
+        t->vals = vals;
+        t->cap = cap;
+    }
+    u32 mask = (u32)t->cap - 1;
+    u32 i = (u32)k->hash & mask;
+    while (t->keys[i]) i = (i + 1) & mask;
+    t->keys[i] = k;
+    t->len++;
+    return &t->vals[i];
+}
+
 typedef struct cp_scope cp_scope;
 struct cp_scope {
     cp_scope *parent;
-    cp_map   *names;  // ordinary identifiers -> cp_sym
-    cp_map   *tags;   // tags -> cp_sym (kind CP_SYM_TAG, ty the tag type)
+    cp_stab   names;  // ordinary identifiers -> cp_sym
+    cp_stab   tags;   // tags -> cp_sym (kind CP_SYM_TAG, ty the tag type)
     i32       depth;
     b32       params;  // a function's parameter list
 };
@@ -3996,6 +5126,8 @@ typedef struct {
     cp_token  *toks;
     i32        pos;
     i32        ntoks;
+    cp_idtab  *ids;       // interned names
+    cp_name  **names;     // per token: an identifier's interned name
     cp_scope  *scope;
     cp_scope  *fnscope;   // parameter scope of the last function declarator
     i32        depth;
@@ -4023,7 +5155,46 @@ typedef struct {
     i32        unevaluated;  // inside sizeof, _Alignof, typeof or a
                              //   _Generic selector: uses read nothing
     cp_attr   *nameattrs;    // [[...]] after the last declarator name
+    cp_map    *kw;           // keyword spellings, for extension patterns
+    cp_map    *xkeys;        // extension keywords -> cp_xpat *[6]
+    cp_map    *xops;         // operator extensions by their first token
+    cp_ext   **xnodes;       // CP_X_NODE extensions
+    i32        nxnodes, capxnodes;
+    cp_token  *xstop;        // the pattern word after the current capture:
+                             //   never guessed to be a type or annotation
+    cp_scope  *xscope;       // where the current extension appears
 } cp_parser;
+
+typedef struct cp_xpat cp_xpat;
+// A compiled pattern: a sequence of literals, capture words and groups.
+typedef struct cp_xel cp_xel;
+struct cp_xel {
+    cp_xel   *next;
+    cp_token *tok;     // a literal or a $word
+    i32       num;     // a $word: its capture number
+    b32       rep;     // a $word inside a repeated group
+    cp_xel  **alts;    // a group: its alternatives
+    i32       nalts;
+    char      how;     // a group: 0 once, '?', '*' or '+'
+};
+
+struct cp_xpat {
+    cp_xpat  *next;    // others with the same keyword, newest first
+    cp_ext   *ext;
+    cp_xel   *seq;     // the pattern after the keyword
+    cp_token **words;  // the capture words, by number (from 1)
+    i32       nwords;
+    b32       scoped;  // declares names local to the extension
+    b32       op;      // starts with $expr: postfix, or infix if it ends
+                       //   with $expr too
+    b32       infix;
+    i32       prec;    // infix: the C operator level it binds at
+};
+static cp_xpat *cp_xat(cp_parser *p, i32 i, i32 where);
+static cp_node *cp_xparse(cp_parser *p, cp_xpat *x, i32 kind);
+static cp_xpat *cp_xop(cp_parser *p, i32 i, b32 infix);
+static cp_node *cp_xparseop(cp_parser *p, cp_xpat *x, cp_node *left);
+static i32 cp_binprec(i32 k);
 
 #define cp_tok(p)      (&(p)->toks[(p)->pos])
 #define cp_peekk(p, n) ((p)->toks[(p)->pos + (n) < (p)->ntoks ? (p)->pos + (n) : (p)->ntoks-1].kind)
@@ -4141,6 +5312,19 @@ static cp_type *cp_qualify(cp_parser *p, cp_type *t, i32 quals)
 static cp_type *cp_unqualified(cp_type *t)
 {
     return t ? t->unqual : t;
+}
+
+// typeof_unqual: without qualifiers, and an array's elements without
+// theirs (qualifiers of an array type are its elements', C23 6.7.3p10)
+static cp_type *cp_unqualarray(cp_parser *p, cp_type *t)
+{
+    if (!t || t->kind != CP_T_ARRAY || !t->base) return cp_unqualified(t);
+    cp_type *e = cp_unqualarray(p, t->base);
+    if (e == t->base) return t;
+    cp_type *a = cp_arrayof(p, e, t->len);
+    a->flags |= t->flags & CP_TF_VLA;
+    a->expr = t->expr;
+    return a;
 }
 
 // After a tag is completed, refresh its qualified copies.
@@ -4293,6 +5477,10 @@ static b32 cp_isfloating(cp_type *t)
 
 static b32 cp_isarith(cp_type *t)  { return cp_isinteger(t) || cp_isfloating(t); }
 static b32 cp_isptr(cp_type *t)    { return t && t->kind == CP_T_POINTER; }
+static b32 cp_isvoid(cp_type *t)
+{
+    return t && t->unqual->kind == CP_T_BUILTIN && t->unqual->basic == CP_BT_VOID;
+}
 static b32 cp_isscalar(cp_type *t)
 {
     return cp_isarith(t) || cp_isptr(t) || (t && t->kind == CP_T_BLOCKPTR);
@@ -4485,20 +5673,50 @@ static void cp_popscope(cp_parser *p)
     if (p->scope->parent) p->scope = p->scope->parent;
 }
 
-static cp_sym *cp_lookup(cp_parser *p, cp_str name)
+// The interned name for a spelling: made if make, else null if none.
+static cp_name *cp_pname(cp_parser *p, cp_str name, b32 make)
 {
+    return cp_intern(p->ids, name, make ? p->mem : 0);
+}
+
+// The interned name of a token's spelling.
+static cp_name *cp_nameoftok(cp_parser *p, cp_token *t)
+{
+    if (p->names && t >= p->toks && t < p->toks + p->ntoks) {
+        cp_name *n = p->names[t - p->toks];
+        if (n) return n;
+    }
+    return cp_pname(p, t->text, 0);
+}
+
+static cp_sym *cp_lookupn(cp_parser *p, cp_name *k)
+{
+    if (!k) return 0;
     for (cp_scope *s = p->scope; s; s = s->parent) {
-        cp_map *m = cp_upsert(&s->names, name, 0);
-        if (m && m->val) return (cp_sym *)m->val;
+        void **v = cp_sget(&s->names, k);
+        if (v && *v) return (cp_sym *)*v;
     }
     return 0;
 }
 
+static cp_sym *cp_lookup(cp_parser *p, cp_str name)
+{
+    return cp_lookupn(p, cp_pname(p, name, 0));
+}
+
+// Look up a token's name.
+static cp_sym *cp_lookupt(cp_parser *p, cp_token *t)
+{
+    return cp_lookupn(p, cp_nameoftok(p, t));
+}
+
 static cp_sym *cp_lookuptag(cp_parser *p, cp_str name, b32 local)
 {
+    cp_name *k = cp_pname(p, name, 0);
+    if (!k) return 0;
     for (cp_scope *s = p->scope; s; s = local ? 0 : s->parent) {
-        cp_map *m = cp_upsert(&s->tags, name, 0);
-        if (m && m->val) return (cp_sym *)m->val;
+        void **v = cp_sget(&s->tags, k);
+        if (v && *v) return (cp_sym *)*v;
     }
     return 0;
 }
@@ -4506,6 +5724,12 @@ static cp_sym *cp_lookuptag(cp_parser *p, cp_str name, b32 local)
 static b32 cp_istypedef(cp_parser *p, cp_str name)
 {
     cp_sym *s = cp_lookup(p, name);
+    return s && s->kind == CP_SYM_TYPEDEF;
+}
+
+static b32 cp_istypedeft(cp_parser *p, cp_token *t)
+{
+    cp_sym *s = cp_lookupt(p, t);
     return s && s->kind == CP_SYM_TYPEDEF;
 }
 
@@ -4534,8 +5758,7 @@ static cp_symref *cp_addref(cp_parser *p, cp_symref **head, cp_symref **tail, cp
 
 static void cp_bindname(cp_parser *p, cp_str name, cp_sym *s)
 {
-    cp_map *m = cp_upsert(&p->scope->names, name, p->mem);
-    m->val = s;
+    *cp_sput(p->mem, &p->scope->names, cp_pname(p, name, 1)) = s;
 }
 
 // Mark how an identifier expression is used (through member access).
@@ -4835,7 +6058,8 @@ static b32 cp_isattrkw(cp_parser *p, i32 i)
     i32 k = p->toks[i].kind;
     return k == CP_K_ATTRIBUTE || k == CP_K_DECLSPEC || k == CP_K_KWATTR ||
            k == CP_K_KWATTRARGS ||
-           (k == CP_LBRACK && i+1 < p->ntoks && p->toks[i+1].kind == CP_LBRACK);
+           (k == CP_LBRACK && i+1 < p->ntoks && p->toks[i+1].kind == CP_LBRACK) ||
+           cp_xat(p, i, CP_X_ANNOT);
 }
 
 // Code whose headers are missing still uses their annotation macros:
@@ -4881,9 +6105,12 @@ static b32 cp_iskrdef(cp_parser *p, i32 i)
 }
 
 static i32 cp_skipattrsat(cp_parser *p, i32 i);
+static b32 cp_xisstop(cp_parser *p, i32 i);
 static b32 cp_ismacroattr(cp_parser *p, i32 i, i32 where)
 {
-    if (p->toks[i].kind != CP_IDENT || cp_lookup(p, p->toks[i].text)) return 0;
+    if (p->xstop && (cp_xisstop(p, i) || cp_xisstop(p, cp_macroattrend(p, i)))) return 0;
+    if (cp_xat(p, i, CP_X_EXPR) || cp_xat(p, i, CP_X_STMT) || cp_xat(p, i, CP_X_DECL)) return 0;
+    if (p->toks[i].kind != CP_IDENT || cp_lookupt(p, &p->toks[i])) return 0;
     if (i+2 >= p->ntoks) return 0;
     i32 j = cp_macroattrend(p, i);
     i32 k = p->toks[j].kind;
@@ -4893,11 +6120,14 @@ static b32 cp_ismacroattr(cp_parser *p, i32 i, i32 where)
     }
     if (where == CP_MA_LEAD && p->toks[i+1].kind == CP_LPAREN && cp_iskrdef(p, i)) return 0;
     switch (where) {
-    case CP_MA_LEAD:
+    case CP_MA_LEAD: {
         // maybe a short run of them, with qualifiers and attributes:
         // "DECLSPEC SDLCALL int f(void);", "API const __attribute__((x)) int"
+        i32 nid = 1;
         for (i32 n = 0; n < 8 && j < p->ntoks-1; n++) {
-            if (k == CP_IDENT && !cp_lookup(p, p->toks[j].text)) {
+            if (k == CP_IDENT && !cp_lookupt(p, &p->toks[j])) {
+                if (nid >= 2 && p->toks[j+1].kind == CP_LPAREN) break;  // the declarator
+                nid++;
                 j = cp_macroattrend(p, j);
             } else if (cp_isqualkw(k) && k != CP_K_ATOMIC) {
                 j++;
@@ -4908,13 +6138,23 @@ static b32 cp_ismacroattr(cp_parser *p, i32 i, i32 where)
             }
             k = p->toks[j].kind;
         }
-        if (k == CP_IDENT && cp_istypedef(p, p->toks[j].text)) {
+        if (k == CP_IDENT && cp_istypedeft(p, &p->toks[j])) {
             // "EXPORT T f(void);" with T a typedef, but not "unknown_t T;"
             i32 k2 = p->toks[j+1 < p->ntoks ? j+1 : j].kind;
             return k2 == CP_IDENT || k2 == CP_STAR || k2 == CP_LPAREN || cp_isqualkw(k2);
         }
+        if (p->toks[i+1].kind != CP_LPAREN && i > 0 && p->toks[i-1].kind != CP_COMMA &&
+            p->toks[i-1].kind != CP_LPAREN) {
+            // "static API T name(" or "API T *name": all unknown, the last
+            // name before the declarator is the type, the first an
+            // annotation
+            if (nid >= 3 && (k == CP_SEMI || k == CP_ASSIGN || k == CP_LBRACK)) return 1;
+            if (nid >= 2 && k == CP_IDENT && p->toks[j+1].kind == CP_LPAREN) return 1;
+            if (nid >= 2 && k == CP_STAR) return 1;
+        }
         return (cp_istypespeckw(k) && k != CP_K_ATOMIC) || cp_isstoragekw(k) ||
                k == CP_K_EXTENSION;
+    }
     case CP_MA_MID: {
         // "int WINAPI f(" but not "int a UNUSED)", where a is the name.
         // No arguments here: in K&R "int f(a) T a;" f(a) is the declarator.
@@ -4926,13 +6166,13 @@ static b32 cp_ismacroattr(cp_parser *p, i32 i, i32 where)
             cp_token *t = &p->toks[i+3 < p->ntoks ? i+3 : i+2];
             return t->kind == CP_RPAREN || t->kind == CP_ELLIPSIS || cp_istypespeckw(t->kind) ||
                    cp_isqualkw(t->kind) || cp_isstoragekw(t->kind) ||
-                   (t->kind == CP_IDENT && cp_istypedef(p, t->text));
+                   (t->kind == CP_IDENT && cp_istypedeft(p, t));
         }
         return (k == CP_IDENT && (k2 == CP_IDENT || k2 == CP_LBRACK)) || k == CP_STAR;
     }
     case CP_MA_TRAIL:
         // maybe a short run of them: "void f(void) NORETURN PRINTF(1, 2);"
-        for (i32 n = 0; n < 4 && k == CP_IDENT && !cp_lookup(p, p->toks[j].text); n++) {
+        for (i32 n = 0; n < 4 && k == CP_IDENT && !cp_lookupt(p, &p->toks[j]); n++) {
             j = cp_macroattrend(p, j);
             k = p->toks[j].kind;
         }
@@ -4978,7 +6218,8 @@ static i32 cp_skipattrsat(cp_parser *p, i32 i)
 static b32 cp_guesstype(cp_parser *p, i32 i)
 {
     cp_token *t = &p->toks[i];
-    if (t->kind != CP_IDENT || cp_lookup(p, t->text)) return 0;
+    if (t->kind != CP_IDENT || cp_lookupt(p, t) || cp_xisstop(p, i)) return 0;
+    if (cp_xat(p, i, CP_X_EXPR) || cp_xat(p, i, CP_X_STMT) || cp_xat(p, i, CP_X_DECL)) return 0;
     if (cp_equals(t->text, S("nullptr")) || cp_equals(t->text, S("true")) ||
         cp_equals(t->text, S("false")) || cp_equals(t->text, S("__func__")) ||
         cp_equals(t->text, S("__FUNCTION__")) ||
@@ -4997,11 +6238,57 @@ static b32 cp_guesstype(cp_parser *p, i32 i)
         i32 j = i + 1;
         while (j < p->ntoks-1 && (p->toks[j].kind == CP_STAR || cp_isqualkw(p->toks[j].kind))) j++;
         if (p->toks[j].kind == CP_RPAREN) return 1;  // (foo *)
+        if (p->toks[j].kind == CP_COMMA) return 1;   // f(foo *, int)
         if (p->toks[j].kind != CP_IDENT) return 0;
         i32 k = p->toks[j+1 < p->ntoks ? j+1 : j].kind;
+        if (k == CP_IDENT && j+2 < p->ntoks && !cp_lookupt(p, &p->toks[j+1])) {
+            // "foo *p UNUSED," an annotation after the name
+            i32 k2 = p->toks[j+2].kind;
+            return k2 == CP_COMMA || k2 == CP_RPAREN || k2 == CP_SEMI || k2 == CP_ASSIGN ||
+                   k2 == CP_LBRACK;
+        }
         return k == CP_SEMI || k == CP_ASSIGN || k == CP_COMMA || k == CP_LBRACK ||
                k == CP_RPAREN || k == CP_LPAREN;
     }
+    return 0;
+}
+
+// An undeclared "NAME(args)" used as a type, a type macro from a missing
+// header: STACK_OF(X509) *chain, LIST_HEAD(foo) head. Returns the index
+// just past the ')' when what follows can only be a declarator, else 0.
+static i32 cp_typemacroend(cp_parser *p, i32 i)
+{
+    cp_token *t = &p->toks[i];
+    if (t->kind != CP_IDENT || i + 2 >= p->ntoks || p->toks[i+1].kind != CP_LPAREN) return 0;
+    if (cp_xisstop(p, i)) return 0;
+    cp_sym *known = cp_lookupt(p, t);
+    if (known && !(known->flags & CP_YF_IMPLICIT)) return 0;   // a guessed call earlier is fine
+    i32 j = cp_skipgroupat(p, i + 1);
+    if (j >= p->ntoks - 1) return 0;
+    // no statement or initializer list inside the arguments
+    for (i32 k = i + 2; k < j - 1; k++) {
+        i32 kk = p->toks[k].kind;
+        if (kk == CP_SEMI || kk == CP_LBRACE || kk == CP_RBRACE || kk == CP_STRLIT) return 0;
+    }
+    i32 k = j, stars = 0;
+    while (k < p->ntoks - 1 && (p->toks[k].kind == CP_STAR || cp_isqualkw(p->toks[k].kind))) {
+        stars += p->toks[k].kind == CP_STAR;
+        k++;
+    }
+    i32 nk = p->toks[k].kind;
+    // a name on the next line is a statement under a loop macro:
+    // list_for_each(p, h)\n    count = 0;
+    if ((p->toks[k].flags & CP_TF_BOL) && !stars) return 0;
+    if (nk == CP_IDENT && !cp_lookupt(p, &p->toks[k])) {
+        i32 after = p->toks[k+1 < p->ntoks ? k+1 : k].kind;
+        if (after == CP_COMMA || after == CP_RPAREN || after == CP_SEMI || after == CP_ASSIGN ||
+            after == CP_LBRACK) return j;
+        // a function returning one: static STACK_OF(X) *f(void)
+        if (after == CP_LPAREN && stars) return j;
+        return 0;
+    }
+    // abstract: f(STACK_OF(X) *, int) and casts (STACK_OF(X) *)p
+    if (stars && (nk == CP_COMMA || nk == CP_RPAREN)) return j;
     return 0;
 }
 
@@ -5011,14 +6298,14 @@ static void cp_guessedtype(cp_parser *p, cp_str name)
 {
     cp_scope *file = p->scope;
     while (file->depth > 0 && file->parent) file = file->parent;
-    cp_map *m = cp_upsert(&file->names, name, p->mem);
-    if (m->val) return;
+    void **m = cp_sput(p->mem, &file->names, cp_pname(p, name, 1));
+    if (*m) return;
     cp_sym *s = cp_new(p->mem, 1, cp_sym);
     s->name = name;
     s->kind = CP_SYM_TYPEDEF;
     s->ty = p->errtype;
     s->flags = CP_YF_IMPLICIT;
-    m->val = s;
+    *m = s;
 }
 
 // Can token i begin a type name (in a cast, sizeof, or parameter)?
@@ -5032,8 +6319,8 @@ static b32 cp_istypestart(cp_parser *p, i32 i)
     }
     if (t->kind == CP_K_EXTENSION) return cp_istypestart(p, i+1);
     if (t->kind == CP_IDENT) {
-        return cp_istypedef(p, t->text) || cp_guesstype(p, i) ||
-               cp_ismacroattr(p, i, CP_MA_LEAD);
+        return cp_istypedeft(p, t) || cp_xat(p, i, CP_X_TYPE) ||
+               cp_guesstype(p, i) || cp_ismacroattr(p, i, CP_MA_LEAD) || cp_typemacroend(p, i);
     }
     return 0;
 }
@@ -5044,7 +6331,7 @@ static b32 cp_istypestart(cp_parser *p, i32 i)
 static b32 cp_istypearg(cp_parser *p, i32 i)
 {
     cp_token *t = &p->toks[i];
-    if (t->kind != CP_IDENT || cp_istypedef(p, t->text)) return cp_istypestart(p, i);
+    if (t->kind != CP_IDENT || cp_istypedeft(p, t)) return cp_istypestart(p, i);
     if (!cp_guesstype(p, i)) return 0;
     i32 j = i + 1;
     if (p->toks[j].kind != CP_STAR) return 1;
@@ -5074,6 +6361,13 @@ static cp_attr *cp_attrone(cp_parser *p)
 {
     cp_attr *a = cp_new(p->mem, 1, cp_attr);
     a->beg = p->pos;
+    cp_xpat *x = cp_xat(p, p->pos, CP_X_ANNOT);
+    if (x) {
+        a->kind = CP_A_EXT;
+        a->ext = cp_xparse(p, x, CP_D_EXT);
+        a->end = p->pos;
+        return a;
+    }
     i32 k = cp_kind(p);
     switch (k) {
     case CP_K_ATTRIBUTE: a->kind = CP_A_GNU; break;
@@ -5318,6 +6612,14 @@ static cp_specs cp_parsespecs(cp_parser *p)
             base = cp_syntype(p, CP_T_AUTOTYPE, tok);
             break;
         case CP_IDENT: {
+            cp_xpat *x = !base && !(bits & ~(CP_B_COMPLEX|CP_B_IMAGINARY)) ?
+                         cp_xat(p, p->pos, CP_X_TYPE) : 0;
+            if (x) {
+                base = cp_syntype(p, CP_T_EXT, tok);
+                base->expr = cp_xparse(p, x, CP_D_EXT);
+                s.any = s.hastype = 1;
+                continue;
+            }
             // After a type only "unsigned X long" (more keywords) and
             // "int X f" (the declarator next) are taken: the printer moves
             // storage classes first and keeps keywords together, so it
@@ -5326,25 +6628,40 @@ static cp_specs cp_parsespecs(cp_parser *p)
             b32 more = !base && cp_istypespeckw(nk) && nk != CP_K_STRUCT && nk != CP_K_UNION &&
                        nk != CP_K_ENUM && nk != CP_K_TYPEOF && nk != CP_K_TYPEOF_UNQUAL &&
                        nk != CP_K_BITINT && nk != CP_K_AUTO_TYPE && nk != CP_K_ATOMIC;
-            if ((!base && !bits && cp_ismacroattr(p, p->pos, CP_MA_LEAD)) ||
-                ((base || bits) && ((more && cp_ismacroattr(p, p->pos, CP_MA_MORE)) ||
-                                    cp_ismacroattr(p, p->pos, CP_MA_MID)))) {
+            b32 viamore = (base || bits) && more && !cp_ismacroattr(p, p->pos, CP_MA_MID) &&
+                          cp_ismacroattr(p, p->pos, CP_MA_MORE);
+            if ((!base && !bits && cp_ismacroattr(p, p->pos, CP_MA_LEAD)) || viamore ||
+                ((base || bits) && cp_ismacroattr(p, p->pos, CP_MA_MID))) {
                 cp_attr *a = cp_macroattr(p);
-                a->aftertype = base || bits;  // printed there, or "A B *p" swaps
-                a->leading = !base && !bits;  // printed before storage classes
+                // "unsigned X long" prints as "X unsigned long": after the
+                // keywords, in a type name, X would read as a name
+                a->aftertype = (base || bits) && !viamore;  // or "A B *p" swaps
+                a->leading = (!base && !bits) || viamore;  // before storage classes
                 cp_attrappend(&s.attrs, a);
                 s.any = 1;
                 continue;
             }
             if (base || (bits & ~(CP_B_COMPLEX|CP_B_IMAGINARY))) goto done;
-            if (cp_istypedef(p, cp_tok(p)->text) || cp_guesstype(p, p->pos)) {
-                if (!cp_istypedef(p, cp_tok(p)->text)) {
+            if (cp_istypedeft(p, cp_tok(p)) || cp_guesstype(p, p->pos)) {
+                if (!cp_istypedeft(p, cp_tok(p))) {
                     cp_warn(p, p->pos, cp_concat(p->mem, S("unknown type name "), cp_tok(p)->text));
                     cp_guessedtype(p, cp_tok(p)->text);
                 }
                 base = cp_syntype(p, CP_T_NAME, tok);
                 base->name = cp_tok(p)->text;
                 break;
+            }
+            {
+                i32 e = cp_typemacroend(p, p->pos);
+                cp_token *first = cp_tok(p), *last = e ? &p->toks[e-1] : 0;
+                if (e && last->file == first->file && last->text.data >= first->text.data) {
+                    // the whole "NAME(args)" as the type's name
+                    cp_warn(p, p->pos, cp_concat(p->mem, S("unknown type macro "), first->text));
+                    base = cp_syntype(p, CP_T_NAME, tok);
+                    base->name = cp_span(first->text.data, last->text.data + last->text.len);
+                    p->pos = e - 1;   // the cp_next below takes the ')'
+                    break;
+                }
             }
             goto done;
         }
@@ -5428,7 +6745,7 @@ static void cp_resolvebase(cp_parser *p, cp_type *t)
         if (t->base) r = t->base->sem;
         else r = t->expr ? t->expr->ty : 0;
         if (!r) r = p->errtype;
-        if (t->flags & CP_TF_UNQUAL) r = cp_unqualified(r);
+        if (t->flags & CP_TF_UNQUAL) r = cp_unqualarray(p, r);
         break;
     case CP_T_ATOMIC:
         r = t->base && t->base->sem ? cp_qualify(p, t->base->sem, CP_Q_ATOMIC) : p->errtype;
@@ -5443,6 +6760,9 @@ static void cp_resolvebase(cp_parser *p, cp_type *t)
         break;
     case CP_T_AUTOTYPE:
         r = p->errtype;  // replaced by the initializer's type
+        break;
+    case CP_T_EXT:
+        r = t->expr && t->expr->ty ? t->expr->ty : p->errtype;
         break;
     }
     t->sem = cp_qualify(p, r, t->quals);
@@ -5469,13 +6789,17 @@ static cp_type *cp_resolve(cp_parser *p, cp_type *t)
         i64 len = -1;
         b32 vla = 0;
         if (t->expr) {
+            if (t->expr->isconst == 1 && t->expr->cval < 0) cp_warn(p, t->expr->tok, S("array size is negative"));
             if (t->expr->isconst == 1) len = t->expr->cval < 0 ? 0 : t->expr->cval;
             else vla = 1;
         } else if (t->flags & CP_TF_VLASTAR) {
             vla = 1;
         }
         r = cp_arrayof(p, elem, len);
-        if (vla) r->flags |= CP_TF_VLA;
+        if (vla) {
+            r->flags |= CP_TF_VLA;
+            r->expr = t->expr;   // the length, shared by copies (typeof_unqual)
+        }
     } break;
     case CP_T_FUNC: {
         r = cp_mktype(p, CP_T_FUNC);
@@ -5561,7 +6885,7 @@ static b32 cp_isnested(cp_parser *p)
     i32 k = p->toks[i].kind;
     if (k == CP_STAR || k == CP_XOR || k == CP_LPAREN) return 1;
     if (k == CP_LBRACK) return p->toks[i+1].kind != CP_LBRACK;
-    if (k == CP_IDENT) return !cp_istypedef(p, p->toks[i].text) && !cp_guesstype(p, i);
+    if (k == CP_IDENT) return !cp_istypedeft(p, &p->toks[i]) && !cp_guesstype(p, i);
     return 0;
 }
 
@@ -5655,7 +6979,7 @@ static void cp_params(cp_parser *p, cp_type *fn)
     p->instruct = 0;
     if (cp_kind(p) == CP_RPAREN) {
         // unprototyped ()
-    } else if (cp_kind(p) == CP_IDENT && !cp_istypedef(p, cp_tok(p)->text) &&
+    } else if (cp_kind(p) == CP_IDENT && !cp_istypedeft(p, cp_tok(p)) &&
                (cp_peekk(p, 1) == CP_COMMA || cp_peekk(p, 1) == CP_RPAREN)) {
         // an identifier list (the cast guess does not apply here: in
         // "int g(x) foo_t x;" the x is a name, not a type)
@@ -5682,7 +7006,7 @@ static void cp_params(cp_parser *p, cp_type *fn)
                 break;
             }
             cp_node *decl = cp_newnode(p, CP_D_DECL, p->pos);
-            if (cp_kind(p) == CP_IDENT && !cp_lookup(p, cp_tok(p)->text) &&
+            if (cp_kind(p) == CP_IDENT && !cp_lookupt(p, cp_tok(p)) &&
                 (cp_peekk(p, 1) == CP_COMMA || cp_peekk(p, 1) == CP_RPAREN)) {
                 // a lone unknown name in a prototype is a type: f(int, va_list)
                 cp_warn(p, p->pos, cp_concat(p->mem, S("unknown type name "), cp_tok(p)->text));
@@ -5753,8 +7077,7 @@ static cp_sym *cp_tagsym(cp_parser *p, i32 kind, cp_str name, b32 local, i32 tok
     t->flags |= CP_TF_INCOMPLETE;
     if (p->scope->params) t->flags |= CP_TF_PROTOTAG;
     s->ty = t;
-    cp_map *m = cp_upsert(&p->scope->tags, name, p->mem);
-    m->val = s;
+    *cp_sput(p->mem, &p->scope->tags, cp_pname(p, name, 1)) = s;
     return s;
 }
 
@@ -6069,6 +7392,8 @@ static void cp_layout(cp_parser *p, cp_type *obj, cp_attr *structattrs)
 static cp_node *cp_memberdecl(cp_parser *p)
 {
     if (cp_kind(p) == CP_K_STATIC_ASSERT) return cp_staticassert(p);
+    cp_xpat *x = cp_xat(p, p->pos, CP_X_DECL);
+    if (x) return cp_xparse(p, x, CP_D_EXT);
     cp_node *decl = cp_newnode(p, CP_D_DECL, p->pos);
     cp_specs sp = cp_parsespecs(p);
     if (!sp.any) cp_fail(p, "expected member declaration");
@@ -6144,8 +7469,7 @@ static cp_type *cp_structspec(cp_parser *p)
                 obj = cp_mktype(p, kind);
                 obj->name = syn->name;
                 s->ty = obj;
-                cp_map *m = cp_upsert(&p->scope->tags, syn->name, p->mem);
-                m->val = s;
+                *cp_sput(p->mem, &p->scope->tags, cp_pname(p, syn->name, 1)) = s;
             }
         } else {
             obj = cp_mktype(p, kind);
@@ -6344,8 +7668,9 @@ static void cp_declare(cp_parser *p, cp_node *d, i32 storage, cp_node *def, b32 
     b32 file = p->scope->depth == 0;
     i32 kind = (storage & CP_SC_TYPEDEF) ? CP_SYM_TYPEDEF :
                ty && ty->kind == CP_T_FUNC ? CP_SYM_FUNC : CP_SYM_VAR;
-    cp_map *slot = cp_upsert(&p->scope->names, d->text, p->mem);
-    cp_sym *s = (cp_sym *)slot->val;
+    cp_name *key = cp_pname(p, d->text, 1);
+    void **slot = cp_sput(p->mem, &p->scope->names, key);
+    cp_sym *s = (cp_sym *)*slot;
     if (s && s->kind == CP_SYM_PARAM && kr) {
         // a K&R parameter's type is adjusted as a prototype's is
         if (ty && ty->kind == CP_T_ARRAY) {
@@ -6365,9 +7690,9 @@ static void cp_declare(cp_parser *p, cp_node *d, i32 storage, cp_node *def, b32 
     b32 merge = s && s->kind == kind && (kind == CP_SYM_TYPEDEF || s->linkage != CP_LINK_NONE);
     if (!s && !file && kind != CP_SYM_TYPEDEF && ((storage & CP_SC_EXTERN) || kind == CP_SYM_FUNC)) {
         for (cp_scope *sc = p->scope->parent; sc; sc = sc->parent) {
-            cp_map *m = cp_upsert(&sc->names, d->text, 0);
-            if (m && m->val) {
-                cp_sym *o = (cp_sym *)m->val;
+            void **m = cp_sget(&sc->names, key);
+            if (m && *m) {
+                cp_sym *o = (cp_sym *)*m;
                 if (o->linkage != CP_LINK_NONE && o->kind == kind) {
                     s = o;
                     merge = 1;
@@ -6387,12 +7712,15 @@ static void cp_declare(cp_parser *p, cp_node *d, i32 storage, cp_node *def, b32 
         }
         s->decl = d;
     }
-    slot->val = s;
+    *cp_sput(p->mem, &p->scope->names, key) = s;
     // composite type: prefer complete arrays and prototypes
     if (!s->ty) {
         s->ty = ty;
     } else if (ty) {
         cp_type *o = s->ty;
+        if (o->kind == CP_T_FUNC && ty->kind == CP_T_FUNC && !cp_compatible(o, ty)) {
+            cp_warn(p, d->tok, cp_concat(p->mem, S("conflicting types for "), d->text));
+        }
         if ((o->kind == CP_T_ARRAY && o->len < 0 && ty->kind == CP_T_ARRAY && ty->len >= 0) ||
             (o->kind == CP_T_FUNC && (o->flags & CP_TF_NOPROTO) && ty->kind == CP_T_FUNC &&
              !(ty->flags & CP_TF_NOPROTO))) {
@@ -6734,6 +8062,10 @@ static const cp_builtindef cp_builtins[] = {
     {"exit", 'v'}, {"_exit", 'v'}, {"fprintf", 'i'}, {"vprintf", 'i'},
     {"vfprintf", 'i'}, {"vsnprintf", 'i'}, {"vsprintf", 'i'},
     {"fputs", 'i'}, {"fputc", 'i'}, {"fwrite", 'z'},
+    {"strncat", 'c'}, {"strdup", 'c'}, {"strndup", 'c'}, {"stpcpy", 'c'},
+    {"stpncpy", 'c'}, {"strpbrk", 'c'}, {"index", 'c'}, {"rindex", 'c'},
+    {"memchr", 'p'}, {"strspn", 'z'}, {"strcspn", 'z'}, {"strnlen", 'z'},
+    {"bzero", 'v'}, {"bcopy", 'v'}, {"bcmp", 'i'},
 };
 
 static cp_type *cp_typecode(cp_parser *p, char code)
@@ -6826,9 +8158,20 @@ static cp_sym *cp_implicitfunc(cp_parser *p, cp_node *id)
     s->decl = id;
     s->depth = 0;
     s->func = 0;
-    cp_map *m = cp_upsert(&file->names, name, p->mem);
-    m->val = s;
+    *cp_sput(p->mem, &file->names, cp_pname(p, name, 1)) = s;
     return s;
+}
+
+// An undeclared name among string literal pieces, as in "%" PRIu64 "\n"
+// or "v" VERSION: a string macro from a missing header.
+static b32 cp_isstrmacro(cp_parser *p, i32 i)
+{
+    cp_token *t = &p->toks[i];
+    if (t->kind != CP_IDENT || i+1 >= p->ntoks || cp_lookupt(p, t)) return 0;
+    i32 prev = i > 0 ? p->toks[i-1].kind : CP_EOF, next = p->toks[i+1].kind;
+    if (next == CP_STRLIT) return 1;
+    return prev == CP_STRLIT && (next == CP_COMMA || next == CP_RPAREN || next == CP_SEMI ||
+                                 next == CP_RBRACE || next == CP_RBRACK || next == CP_COLON);
 }
 
 static cp_node *cp_strlit(cp_parser *p)
@@ -6837,7 +8180,12 @@ static cp_node *cp_strlit(cp_parser *p)
     i32 first = p->pos;
     i32 width = 1;     // element size
     i32 elem = 0;      // 0 char, 1 wchar, 2 char16, 3 char32, 4 u8
-    while (cp_kind(p) == CP_STRLIT) {
+    while (cp_kind(p) == CP_STRLIT || cp_isstrmacro(p, p->pos)) {
+        if (cp_kind(p) == CP_IDENT) {
+            cp_warn(p, p->pos, cp_concat(p->mem, S("unknown name taken for a string macro: "), cp_tok(p)->text));
+            cp_next(p);
+            continue;
+        }
         cp_str t = cp_tok(p)->text;
         if (t.data[0] == 'L') { elem = 1; }
         else if (t.data[0] == 'u' && t.data[1] == '8') { if (!elem) elem = 4; }
@@ -6856,6 +8204,7 @@ static cp_node *cp_strlit(cp_parser *p)
     char *buf = cp_new(p->mem, cap+4, char);
     iz len = 0;
     for (i32 i = first; i < last; i++) {
+        if (p->toks[i].kind != CP_STRLIT) continue;  // a string macro
         cp_str t = p->toks[i].text;
         char *s = t.data, *e = t.data + t.len - 1;
         b32 rawstr = 0;
@@ -7179,10 +8528,11 @@ static cp_node *cp_postfixops(cp_parser *p, cp_node *n);
 static cp_node *cp_ident(cp_parser *p)
 {
     cp_node *n = cp_newnode(p, CP_E_IDENT, p->pos);
-    n->text = cp_tok(p)->text;
+    cp_token *t = cp_tok(p);
+    n->text = t->text;
     cp_next(p);
     if (p->inoffsetof) return n;
-    cp_sym *s = cp_lookup(p, n->text);
+    cp_sym *s = cp_lookupt(p, t);
     if (!s) {
         if (cp_equals(n->text, S("__func__")) || cp_equals(n->text, S("__FUNCTION__")) ||
             cp_equals(n->text, S("__PRETTY_FUNCTION__"))) {
@@ -7382,6 +8732,15 @@ static cp_node *cp_call(cp_parser *p, cp_node *fnexpr)
     if (ft && ft->kind == CP_T_BLOCKPTR) ft = ft->base;
     if (ft && ft->kind == CP_T_FUNC) {
         n->ty = ft->base;
+        if (!(ft->flags & CP_TF_NOPROTO) && !builtin) {   // against the prototype
+            i32 na = 0;
+            for (cp_node *x = n->list; x; x = x->next) na++;
+            if (na > ft->nargs && !(ft->flags & CP_TF_VARIADIC)) {
+                cp_warn(p, n->tok, S("too many arguments to function"));
+            } else if (na < ft->nargs) {
+                cp_warn(p, n->tok, S("too few arguments to function"));
+            }
+        }
     } else if (ft) {
         cp_warn(p, n->tok, S("called object is not a function"));
     }
@@ -7547,6 +8906,8 @@ static cp_node *cp_member(cp_parser *p, cp_node *base)
             n->ty = cp_qualify(p, m->ty, quals & ~CP_Q_RESTRICT);
         } else if (st->members) {
             cp_warn(p, n->tok, cp_concat(p->mem, S("no member named "), n->text));
+        } else {
+            cp_warn(p, n->tok, cp_concat(p->mem, S("member access on incomplete type: "), n->text));
         }
     } else if (base->ty) {
         cp_warn(p, n->tok, cp_concat(p->mem, S("member access on non-struct: "), n->text));
@@ -7563,7 +8924,10 @@ static cp_node *cp_postfixops(cp_parser *p, cp_node *n)
     for (;;) {
         if (++count > CPARSE_MAXDEPTH*4) cp_fail(p, "expression too long");
         i32 k = cp_kind(p);
-        if (k == CP_LPAREN) {
+        cp_xpat *x = cp_xop(p, p->pos, 0);
+        if (x) {
+            n = cp_xparseop(p, x, n);
+        } else if (k == CP_LPAREN) {
             n = cp_call(p, n);
         } else if (k == CP_LBRACK && cp_peekk(p, 1) != CP_LBRACK) {
             cp_node *x = cp_newnode(p, CP_E_INDEX, n->tok);
@@ -7614,6 +8978,8 @@ static cp_node *cp_compoundlit(cp_parser *p, cp_node *tn, i32 tok)
 
 static cp_node *cp_primary(cp_parser *p)
 {
+    cp_xpat *x = cp_xat(p, p->pos, CP_X_EXPR);
+    if (x) return cp_xparse(p, x, CP_E_EXT);
     cp_softname(p, p->pos);
     cp_token *t = cp_tok(p);
     cp_node *n;
@@ -7660,11 +9026,19 @@ static cp_node *cp_primary(cp_parser *p)
             cp_finish(p, n);
             return n;
         } else {
+            i32 open = p->pos;
             cp_next(p);
             cp_enter(p);
             n = cp_expr(p);
             p->depth--;
             cp_expect(p, CP_RPAREN, "expected ')'");
+            // the range takes in the parentheses, so that what is built on
+            // it, "(a + b) * c", starts at the first of them (a string's
+            // tokens are its pieces, so it keeps them)
+            if (n->kind != CP_E_STRING) {
+                n->tok = open;
+                n->endtok = p->pos;
+            }
             return n;
         }
     default:
@@ -7678,7 +9052,7 @@ static b32 cp_iscaststart(cp_parser *p)
     if (cp_istypestart(p, p->pos+1)) return 1;
     // (undeclared) followed by an operand: guess a cast
     cp_token *t = &p->toks[p->pos+1];
-    if (t->kind == CP_IDENT && !cp_lookup(p, t->text) && cp_peekk(p, 2) == CP_RPAREN) {
+    if (t->kind == CP_IDENT && !cp_lookupt(p, t) && cp_peekk(p, 2) == CP_RPAREN) {
         i32 k = cp_peekk(p, 3);
         return k == CP_IDENT || k == CP_INTLIT || k == CP_FLOATLIT || k == CP_CHARLIT || k == CP_STRLIT;
     }
@@ -7744,7 +9118,10 @@ static void cp_foldunary(cp_parser *p, cp_node *n)
         i64 v = a->cval;
         switch (n->op) {
         case CP_PLUS:  break;
-        case CP_MINUS: v = (i64)(0 - (u64)v); break;
+        case CP_MINUS:   // -INT64_MIN as a 128-bit value is 2^63: unknown
+            if (v == INT64_MIN && n->ty->size > 8) return;
+            v = (i64)(0 - (u64)v);
+            break;
         case CP_TILDE: v = ~v; break;
         case CP_NOT:   v = !v; break;
         default: return;
@@ -7792,7 +9169,12 @@ static cp_node *cp_unary(cp_parser *p)
         n->op = k;
         cp_next(p);
         cp_enter(p);
-        n->a = (k == CP_INC || k == CP_DEC) ? cp_unary(p) : cp_castexpr(p);
+        // a compound literal is a postfix expression: (int){1} is read as
+        // a cast expression is, and a cast itself is no lvalue
+        n->a = cp_castexpr(p);
+        if ((k == CP_INC || k == CP_DEC) && n->a->kind == CP_E_CAST) {
+            cp_warn(p, n->a->tok, S("lvalue required as increment or decrement operand"));
+        }
         p->depth--;
         cp_type *t = n->a->ty;
         switch (k) {
@@ -7990,6 +9372,15 @@ static void cp_foldbinary(cp_parser *p, cp_node *n)
             case CP_SHL:
                 over = y > 0 && (uns ? ux >> (64 - y) : ux >> (63 - y)) != 0;
                 break;
+            // a 128-bit value is cval sign-extended: an unsigned one held
+            // negative is 2^127 or more, past what 64-bit division and
+            // shifts compute; and INT64_MIN / -1 is 2^63
+            case CP_SLASH: case CP_PERCENT:
+                over = uns ? x < 0 || y < 0 : op == CP_SLASH && x == INT64_MIN && y == -1;
+                break;
+            case CP_SHR:
+                over = uns && x < 0;
+                break;
             }
             if (over) return;
         }
@@ -8108,6 +9499,12 @@ static cp_node *cp_binary(cp_parser *p, i32 minprec)
     cp_node *l = cp_castexpr(p);
     i32 count = 0;
     for (;;) {
+        cp_xpat *x = cp_xop(p, p->pos, 1);
+        if (x && x->prec >= minprec) {
+            if (++count > CPARSE_MAXDEPTH*4) cp_fail(p, "expression too long");
+            l = cp_xparseop(p, x, l);
+            continue;
+        }
         i32 k = cp_kind(p);
         i32 prec = cp_binprec(k);
         if (!prec || prec < minprec) return l;
@@ -8152,7 +9549,9 @@ static cp_node *cp_condexpr(cp_parser *p)
     cp_node *x = n->b ? n->b : n->a;
     cp_type *ta = cp_optype(p, x);
     cp_type *tb = cp_optype(p, n->c);
-    if (cp_isarith(ta) && cp_isarith(tb)) {
+    if (cp_isvoid(ta) || cp_isvoid(tb)) {   // C11 6.5.15p5: then void
+        n->ty = p->bt[CP_BT_VOID];
+    } else if (cp_isarith(ta) && cp_isarith(tb)) {
         n->ty = cp_uac(p, ta, tb);
     } else if (cp_isptr(ta) && cp_isptr(tb) && cp_isnullconst(x)) {
         n->ty = tb;
@@ -8252,6 +9651,7 @@ static cp_node *cp_parseexprat(cp_parser *p, i32 beg, i32 end)
     i32 savepos = p->pos;
     i32 savedepth = p->depth;
     i32 saveuneval = p->unevaluated;
+    cp_scope *savescope = p->scope;
     jmp_buf *saveerr = p->err;
     jmp_buf jb;
     cp_node *volatile r = 0;
@@ -8272,6 +9672,7 @@ static cp_node *cp_parseexprat(cp_parser *p, i32 beg, i32 end)
     p->pos = savepos;
     p->depth = savedepth;
     p->unevaluated = saveuneval;
+    p->scope = savescope;
     return r;
 }
 
@@ -8335,6 +9736,7 @@ static void cp_applypragmas(cp_parser *p)
 // --- statements
 
 static cp_node *cp_stmt(cp_parser *p);
+static cp_node *cp_substmt(cp_parser *p);
 static cp_node *cp_blockitem(cp_parser *p);
 
 static cp_node *cp_label(cp_parser *p)
@@ -8477,12 +9879,26 @@ static cp_node *cp_condition(cp_parser *p)
     return e;
 }
 
+static cp_node *cp_substmt(cp_parser *p)
+{
+    cp_pushscope(p);
+    cp_node *n = cp_stmt(p);
+    cp_popscope(p);
+    return n;
+}
+
 static cp_node *cp_stmt(cp_parser *p)
 {
     cp_enter(p);
     cp_applypragmas(p);
     i32 tok = p->pos;
     cp_node *n = 0;
+    cp_xpat *x = cp_xat(p, p->pos, CP_X_STMT);
+    if (x) {
+        n = cp_xparse(p, x, CP_S_EXT);
+        p->depth--;
+        return n;
+    }
     switch (cp_kind(p)) {
     case CP_LBRACE:
         n = cp_compound(p, 1);
@@ -8491,31 +9907,42 @@ static cp_node *cp_stmt(cp_parser *p)
         n = cp_newnode(p, CP_S_NULL, tok);
         cp_next(p);
         break;
+    // selection and iteration statements are blocks, and so are their
+    // substatements (C11 6.8.4p3, 6.8.5p5): a tag declared in the
+    // condition, as in if (sizeof(enum {in = 1})), ends with them
     case CP_K_IF:
         n = cp_newnode(p, CP_S_IF, tok);
         cp_next(p);
+        cp_pushscope(p);
         n->a = cp_condition(p);
-        n->b = cp_stmt(p);
-        if (cp_accept(p, CP_K_ELSE)) n->c = cp_stmt(p);
+        n->b = cp_substmt(p);
+        if (cp_accept(p, CP_K_ELSE)) n->c = cp_substmt(p);
+        cp_popscope(p);
         break;
     case CP_K_SWITCH:
         n = cp_newnode(p, CP_S_SWITCH, tok);
         cp_next(p);
+        cp_pushscope(p);
         n->a = cp_condition(p);
-        n->b = cp_stmt(p);
+        n->b = cp_substmt(p);
+        cp_popscope(p);
         break;
     case CP_K_WHILE:
         n = cp_newnode(p, CP_S_WHILE, tok);
         cp_next(p);
+        cp_pushscope(p);
         n->a = cp_condition(p);
-        n->b = cp_stmt(p);
+        n->b = cp_substmt(p);
+        cp_popscope(p);
         break;
     case CP_K_DO:
         n = cp_newnode(p, CP_S_DO, tok);
         cp_next(p);
-        n->b = cp_stmt(p);
+        cp_pushscope(p);
+        n->b = cp_substmt(p);
         cp_expect(p, CP_K_WHILE, "expected 'while' after do body");
         n->a = cp_condition(p);
+        cp_popscope(p);
         cp_expect(p, CP_SEMI, "expected ';' after do-while");
         break;
     case CP_K_FOR:
@@ -8538,7 +9965,7 @@ static cp_node *cp_stmt(cp_parser *p)
         cp_expect(p, CP_SEMI, "expected ';' in for");
         if (cp_kind(p) != CP_RPAREN) n->c = cp_expr(p);
         cp_expect(p, CP_RPAREN, "expected ')' after for");
-        n->b = cp_stmt(p);
+        n->b = cp_substmt(p);
         cp_popscope(p);
         break;
     case CP_K_GOTO:
@@ -8660,6 +10087,19 @@ static cp_node *cp_stmt(cp_parser *p)
         }
         n = cp_newnode(p, CP_S_EXPR, tok);
         n->a = cp_expr(p);
+        b32 blockmacro = n->a->kind == CP_E_IDENT && !n->a->sym && cp_kind(p) == CP_LBRACE;
+        if (blockmacro || (cp_kind(p) != CP_SEMI && n->a->kind == CP_E_CALL &&
+            n->a->a->kind == CP_E_IDENT && n->a->a->sym &&
+            (n->a->a->sym->flags & CP_YF_IMPLICIT) &&
+            (cp_kind(p) == CP_LBRACE || (cp_tok(p)->flags & CP_TF_BOL)))) {
+            // An undeclared "name(args) statement": a loop macro from a
+            // missing header, like list_for_each_entry(p, h, m) { ... },
+            // or "name { ... }", a block macro like TRY { ... }.
+            n->kind  = CP_S_WHILE;
+            n->flags = CP_NF_MACROLOOP;
+            n->b = cp_stmt(p);
+            break;
+        }
         cp_expect(p, CP_SEMI, "expected ';' after expression");
     }
     cp_finish(p, n);
@@ -8671,6 +10111,9 @@ static cp_node *cp_blockitem(cp_parser *p)
 {
     cp_applypragmas(p);
     if (cp_kind(p) == CP_IDENT && cp_peekk(p, 1) == CP_COLON) return cp_stmt(p);
+    if (cp_xat(p, p->pos, CP_X_STMT)) return cp_stmt(p);
+    cp_xpat *x = cp_xat(p, p->pos, CP_X_DECL);
+    if (x) return cp_xparse(p, x, CP_D_EXT);
     if (cp_kind(p) == CP_K_EXTENSION) {
         // __extension__ before a declaration or an expression
         i32 j = p->pos;
@@ -8683,6 +10126,33 @@ static cp_node *cp_blockitem(cp_parser *p)
     return cp_stmt(p);
 }
 
+// Where to resume after a block item that failed to parse: after the
+// next ';' or brace group at its level, or before the '}' ending the block.
+static i32 cp_stmtsync(cp_parser *p, i32 start)
+{
+    i32 depth = 0;
+    for (i32 i = start; i < p->ntoks-1; i++) {
+        i32 k = p->toks[i].kind;
+        if (k == CP_LBRACE || k == CP_LPAREN || k == CP_LBRACK) {
+            depth++;
+        } else if (k == CP_RPAREN || k == CP_RBRACK) {
+            if (depth > 0) depth--;
+            // "MACRO(...)" with no ';', the next statement on a new line
+            cp_token *nx = &p->toks[i+1];
+            if (depth == 0 && k == CP_RPAREN && (nx->flags & CP_TF_BOL) &&
+                (nx->kind == CP_IDENT || nx->kind == CP_RBRACE || nx->kind >= CP_K_AUTO)) {
+                return i + 1;
+            }
+        } else if (k == CP_RBRACE) {
+            if (depth == 0) return i;
+            if (--depth == 0) return i + 1;
+        } else if (k == CP_SEMI && depth == 0) {
+            return i + 1;
+        }
+    }
+    return p->ntoks-1;
+}
+
 static cp_node *cp_compound(cp_parser *p, b32 newscope)
 {
     cp_node *n = cp_newnode(p, CP_S_COMPOUND, p->pos);
@@ -8690,10 +10160,41 @@ static cp_node *cp_compound(cp_parser *p, b32 newscope)
     cp_enter(p);
     if (newscope) cp_pushscope(p);
     cp_node head = {0};
-    cp_node *tail = &head;
+    cp_node *volatile tail = &head;
+    jmp_buf *volatile saveerr = p->err;
+    cp_scope *volatile savescope = p->scope;
+    volatile i32 savedepth = p->depth;
+    volatile i32 saveinstruct = p->instruct, saveoffsetof = p->inoffsetof;
+    volatile i32 saveuneval = p->unevaluated, savequiet = p->diags->quiet;
     while (cp_kind(p) != CP_RBRACE) {
         if (cp_kind(p) == CP_EOF) cp_fail(p, "expected '}'");
-        tail = tail->next = cp_blockitem(p);
+        // A block item that fails to parse (usually a macro whose header
+        // is missing) becomes a CP_D_ERROR item; the rest of the function
+        // is still parsed.
+        volatile i32 start = p->pos;
+        jmp_buf jb;
+        if (setjmp(jb)) {
+            p->err = saveerr;
+            p->scope = savescope;
+            p->depth = savedepth;
+            p->instruct = saveinstruct;
+            p->inoffsetof = saveoffsetof;
+            p->unevaluated = saveuneval;
+            p->diags->quiet = savequiet;
+            p->xstop = 0;
+            i32 stop = cp_stmtsync(p, start);
+            if (stop <= start) stop = start + 1;
+            cp_node *e = cp_newnode(p, CP_D_ERROR, start);
+            e->ival = stop;
+            e->endtok = stop;
+            p->pos = stop;
+            tail = tail->next = e;
+            continue;
+        }
+        p->err = &jb;
+        cp_node *item = cp_blockitem(p);
+        p->err = saveerr;
+        tail = tail->next = item;
     }
     cp_applypragmas(p);
     cp_next(p);
@@ -8797,6 +10298,16 @@ static cp_node *cp_funcdef(cp_parser *p, cp_node *decl, cp_node *d, i32 storage)
         }
         ft->args = args;
         ft->nargs = n;
+    }
+
+    // the parameters belong to this function (their declarators were
+    // read while the enclosing one, or none, was current)
+    for (cp_node *x = d->type && d->type->kind == CP_T_FUNC ? d->type->params : 0; x; x = x->next) {
+        if (x->sym) x->sym->func = d->sym;
+        for (cp_node *m = x->kind == CP_D_DECL ? x->list : 0; m; m = m->next) if (m->sym) m->sym->func = d->sym;
+    }
+    for (cp_node *x = fn->b; x; x = x->next) {
+        for (cp_node *m = x->kind == CP_D_DECL ? x->list : 0; m; m = m->next) if (m->sym) m->sym->func = d->sym;
     }
 
     cp_sym *savefunc = p->curfunc;
@@ -8940,6 +10451,769 @@ static cp_node *cp_declaration(cp_parser *p, i32 ctx)
     return decl;
 }
 
+// --- language extensions
+
+
+// Lex extension pattern text into parser tokens (keywords resolved).
+static cp_token *cp_xlex(cp_parser *p, char const *text, i32 *count)
+{
+    cp_lexstate ls = {0};
+    ls.mem = p->mem;
+    cp_pptok *head = cp_lexfile(&ls, cp_cstr((char *)(text ? text : "")), 0);
+    i32 n = 0;
+    for (cp_pptok *t = head; t; t = t->next) n += t->kind > CP_EOF && t->kind < CP_NTOKKINDS;
+    cp_token *r = cp_new(p->mem, n+1, cp_token);
+    i32 i = 0;
+    for (cp_pptok *t = head; t; t = t->next) {
+        if (t->kind <= CP_EOF || t->kind >= CP_NTOKKINDS) continue;
+        r[i].text = t->text;
+        r[i].kind = t->kind == CP_IDENT ? cp_keyword(p->kw, t->text) : t->kind;
+        i++;
+    }
+    r[n].kind = CP_EOF;
+    *count = n;
+    return r;
+}
+
+static b32 cp_xisword(cp_token *t)
+{
+    return t->kind == CP_IDENT && t->text.len > 1 && t->text.data[0] == '$';
+}
+
+static const char *const cp_xwords[] = {
+    "expr", "exprs", "type", "types", "name", "names", "stmt", "block",
+    "decl", "var", "params", "newtype", "newtypes", "tokens",
+};
+
+typedef struct {
+    cp_parser *p;
+    cp_token  *t;
+    i32        n, i;
+    cp_token **words;
+    i32        nwords;
+    cp_str     why;
+} cp_xcomp;
+
+// $[ $| $]: "$" followed by [, | or ].
+static b32 cp_xmark(cp_xcomp *c, i32 i, i32 kind)
+{
+    return i+1 < c->n && c->t[i].kind == CP_IDENT && cp_equals(c->t[i].text, S("$")) &&
+           c->t[i+1].kind == kind;
+}
+
+static cp_xel *cp_xseq(cp_xcomp *c, b32 rep)
+{
+    cp_xel head = {0};
+    cp_xel *tail = &head;
+    while (c->i < c->n && !c->why.len) {
+        if (cp_xmark(c, c->i, CP_RBRACK) || cp_xmark(c, c->i, CP_OR)) break;
+        cp_xel *e = cp_new(c->p->mem, 1, cp_xel);
+        if (cp_xmark(c, c->i, CP_LBRACK)) {
+            i32 depth = 0, j = c->i;
+            for (; j < c->n; j++) {
+                if (cp_xmark(c, j, CP_LBRACK)) depth++;
+                else if (cp_xmark(c, j, CP_RBRACK) && --depth == 0) break;
+            }
+            if (j >= c->n) {
+                c->why = S("$[ without $]");
+                break;
+            }
+            i32 sk = j+2 < c->n ? c->t[j+2].kind : 0;
+            e->how = sk == CP_QUESTION ? '?' : sk == CP_STAR ? '*' : sk == CP_PLUS ? '+' : 0;
+            b32 r = rep || e->how == '*' || e->how == '+';
+            c->i += 2;
+            i32 cap = 4;
+            e->alts = cp_new(c->p->mem, cap, cp_xel *);
+            for (;;) {
+                if (e->nalts == cap) {
+                    cp_xel **v = cp_new(c->p->mem, cap*2, cp_xel *);
+                    for (i32 k = 0; k < e->nalts; k++) v[k] = e->alts[k];
+                    e->alts = v;
+                    cap *= 2;
+                }
+                e->alts[e->nalts++] = cp_xseq(c, r);
+                if (c->why.len) break;
+                if (cp_xmark(c, c->i, CP_OR)) {
+                    c->i += 2;
+                    continue;
+                }
+                c->i += 2 + (e->how != 0);  // $] and its suffix
+                break;
+            }
+        } else {
+            cp_token *t = &c->t[c->i++];
+            e->tok = t;
+            if (t->kind == CP_IDENT && cp_equals(t->text, S("$"))) {
+                c->why = S("a $ that is not $[, $| or $]");
+            } else if (cp_xisword(t)) {
+                b32 ok = 0;
+                for (iz w = 0; w < cp_countof(cp_xwords); w++) {
+                    ok |= cp_equals(cp_span(t->text.data+1, t->text.data+t->text.len), cp_cstr((char *)cp_xwords[w]));
+                }
+                if (!ok) c->why = cp_concat(c->p->mem, S("unknown pattern word "), t->text);
+                e->num = ++c->nwords;
+                e->rep = rep;
+                c->words[e->num] = t;
+            }
+        }
+        tail = tail->next = e;
+    }
+    return head.next;
+}
+
+// Compile pattern tokens t[0..n).
+static cp_xel *cp_xcompile(cp_parser *p, cp_token *t, i32 n, cp_token ***words, i32 *nwords, cp_str *why)
+{
+    cp_xcomp c = {0};
+    c.p = p;
+    c.t = t;
+    c.n = n;
+    c.words = cp_new(p->mem, n + 1, cp_token *);
+    cp_xel *seq = cp_xseq(&c, 0);
+    if (!c.why.len && c.i < c.n) c.why = S("$] or $| outside $[ ... $]");
+    *words = c.words;
+    *nwords = c.nwords;
+    *why = c.why;
+    return seq;
+}
+
+static void cp_xdefine1(cp_parser *p, cp_ext *e)
+{
+    if (!e) return;
+    if (e->where == CP_X_NODE) {
+        if (p->nxnodes == p->capxnodes) {
+            i32 cap = p->capxnodes ? p->capxnodes*2 : 8;
+            cp_ext **v = cp_new(p->mem, cap, cp_ext *);
+            for (i32 i = 0; i < p->nxnodes; i++) v[i] = p->xnodes[i];
+            p->xnodes = v;
+            p->capxnodes = cap;
+        }
+        p->xnodes[p->nxnodes++] = e;
+        return;
+    }
+    i32 n = 0;
+    cp_token *t = cp_xlex(p, e->syntax, &n);
+    cp_str why = {0};
+    b32 op = n > 0 && cp_equals(t[0].text, S("$expr"));
+    if (e->where < CP_X_STMT || e->where > CP_X_ANNOT) {
+        why = S("bad 'where'");
+    } else if (!n || (cp_xisword(&t[0]) && !op)) {
+        why = S("syntax must start with a keyword or $expr");
+    } else if (op && (n < 2 || cp_xisword(&t[1]) || e->where != CP_X_EXPR)) {
+        why = S("an operator is an expression, and $expr is followed by a token");
+    }
+    i32 key = op ? 1 : 0;
+    cp_token **words = 0;
+    i32 nwords = 0;
+    cp_xel *seq = 0;
+    if (!why.len) seq = cp_xcompile(p, t + key + 1, n - key - 1, &words, &nwords, &why);
+    if (why.len) {
+        cp_str m = cp_concat(p->mem, S("extension \""), cp_cstr((char *)(e->syntax ? e->syntax : "")));
+        m = cp_concat(p->mem, m, S("\": "));
+        cp_diag(p->diags, 0, -1, 0, 0, 0, cp_concat(p->mem, m, why));
+        return;
+    }
+    cp_xpat *x = cp_new(p->mem, 1, cp_xpat);
+    x->ext = e;
+    x->seq = seq;
+    x->words = words;
+    x->nwords = nwords;
+    x->op = op;
+    cp_xel *last = seq;
+    while (last && last->next) last = last->next;
+    x->infix = op && last && !last->nalts && cp_equals(last->tok->text, S("$expr"));
+    x->prec = cp_binprec(t[key].kind);
+    if (!x->prec) x->prec = cp_binprec(CP_OROR);
+    for (i32 i = 1; i <= nwords; i++) {
+        cp_str w = words[i]->text;
+        x->scoped |= cp_equals(w, S("$var")) || cp_equals(w, S("$params")) ||
+                     cp_equals(w, S("$newtype")) || cp_equals(w, S("$newtypes"));
+    }
+    cp_map *m = cp_upsert(op ? &p->xops : &p->xkeys, t[key].text, p->mem);
+    if (!m->val) m->val = cp_new(p->mem, 8, cp_xpat *);
+    cp_xpat **head = &((cp_xpat **)m->val)[op ? 0 : e->where];  // where <= 6
+    x->next = *head;
+    *head = x;
+}
+
+// The extension of this kind whose keyword is token i, if any. A keyword
+// declared as an ordinary name in scope is that name instead.
+static b32 cp_xlit(cp_token *have, cp_token *want);
+
+// Could the pattern start at token i? For extensions of C's keywords
+// ("break $name;"), which leave the keyword's own uses alone.
+static b32 cp_xcanstartel(cp_parser *p, i32 i, cp_xel *e)
+{
+    for (; e; e = e->next) {
+        if (e->nalts) {
+            for (i32 k = 0; k < e->nalts; k++) {
+                if (cp_xcanstartel(p, i, e->alts[k])) return 1;
+            }
+            if (e->how == '?' || e->how == '*') continue;  // or skipped
+            return 0;
+        }
+        cp_token *t = &p->toks[i], *w = e->tok;
+        if (!cp_xisword(w)) return cp_xlit(t, w);
+        cp_str v = w->text;
+        if (cp_equals(v, S("$name")) || cp_equals(v, S("$names")) ||
+            cp_equals(v, S("$newtype")) || cp_equals(v, S("$newtypes"))) {
+            return t->kind == CP_IDENT;
+        }
+        if (cp_equals(v, S("$block"))) return t->kind == CP_LBRACE;
+        return t->kind != CP_SEMI && t->kind != CP_RPAREN && t->kind != CP_RBRACE &&
+               t->kind != CP_RBRACK && t->kind != CP_EOF;
+    }
+    return 1;
+}
+
+static b32 cp_xcanstart(cp_parser *p, i32 i, cp_xpat *x)
+{
+    return cp_xcanstartel(p, i, x->seq);
+}
+
+static cp_xpat *cp_xat(cp_parser *p, i32 i, i32 where)
+{
+    if (!p->xkeys) return 0;
+    cp_token *t = &p->toks[i];
+    if (t->kind == CP_EOF) return 0;
+    cp_map *m = cp_upsert(&p->xkeys, t->text, 0);
+    cp_xpat *x = m ? ((cp_xpat **)m->val)[where] : 0;
+    if (!x) return 0;
+    // An undeclared identifier is the keyword: the pattern that can start
+    // here, or the only one (to report what is wrong). Otherwise, as for
+    // C's keywords and punctuators, only where a pattern can start.
+    b32 plain = 0;
+    if (t->kind == CP_IDENT) {
+        cp_sym *s = cp_lookupt(p, t);
+        plain = !s || (s->flags & CP_YF_IMPLICIT);
+    }
+    cp_xpat *first = 0;
+    for (; x; x = x->next) {
+        if (t->kind == CP_IDENT && !plain && !(x->ext->flags & CP_XF_OVERRIDE)) continue;
+        if (!first) first = x;
+        if (cp_xcanstart(p, i+1, x)) return x;
+    }
+    return plain ? first : 0;
+}
+
+// An operator extension at token i: infix, or postfix.
+static cp_xpat *cp_xop(cp_parser *p, i32 i, b32 infix)
+{
+    if (!p->xops || p->toks[i].kind == CP_EOF) return 0;
+    cp_map *m = cp_upsert(&p->xops, p->toks[i].text, 0);
+    for (cp_xpat *x = m ? ((cp_xpat **)m->val)[0] : 0; x; x = x->next) {
+        if (x->infix == infix && cp_xcanstart(p, i+1, x)) return x;
+    }
+    return 0;
+}
+
+static b32 cp_xlit(cp_token *have, cp_token *want)
+{
+    if (have->kind != want->kind) return 0;
+    switch (want->kind) {
+    case CP_IDENT: case CP_K_KWATTR: case CP_K_KWATTRARGS:
+    case CP_INTLIT: case CP_FLOATLIT: case CP_CHARLIT: case CP_STRLIT: case CP_OTHER:
+        return cp_equals(have->text, want->text);
+    }
+    return 1;
+}
+
+static b32 cp_xisstop(cp_parser *p, i32 i)
+{
+    return p->xstop && p->toks[i].kind == CP_IDENT && cp_equals(p->toks[i].text, p->xstop->text);
+}
+
+// At the end of a list: the pattern's next word is here (or a closer).
+static b32 cp_xstop(cp_parser *p, cp_token *stop)
+{
+    if (stop && !cp_xisword(stop)) return cp_xlit(cp_tok(p), stop);
+    i32 k = cp_kind(p);
+    return k == CP_RPAREN || k == CP_RBRACK || k == CP_RBRACE || k == CP_SEMI || k == CP_EOF;
+}
+
+static cp_type *cp_xopaque(cp_parser *p, cp_str name)
+{
+    cp_type *t = cp_mktype(p, CP_T_STRUCT);
+    t->name = name;
+    t->size = -1;
+    t->align = 1;
+    t->flags = CP_TF_INCOMPLETE;
+    return t;
+}
+
+static cp_node *cp_xname(cp_parser *p, b32 newtype)
+{
+    cp_softname(p, p->pos);
+    if (cp_kind(p) != CP_IDENT) cp_fail(p, "expected a name");
+    cp_node *n = cp_newnode(p, CP_E_IDENT, p->pos);
+    n->text = cp_tok(p)->text;
+    cp_next(p);
+    if (newtype) {
+        cp_sym *s = cp_newsym(p, n->text, CP_SYM_TYPEDEF);
+        s->ty = cp_xopaque(p, n->text);
+        s->decl = n;
+        s->flags |= CP_YF_DEFINED;
+        n->sym = s;
+        cp_addref(p, &s->decls, &s->lastdecl_, n, 0, CP_RF_DECL);
+        cp_bindname(p, n->text, s);
+    }
+    return n;
+}
+
+// A type name of specifiers and pointers only: "const char *".
+static cp_node *cp_xbaretype(cp_parser *p)
+{
+    cp_node *n = cp_newnode(p, CP_E_TYPEARG, p->pos);
+    cp_specs sp = cp_parsespecs(p);
+    if (!sp.any) cp_fail(p, "expected type name");
+    cp_type *t = sp.type;
+    while (cp_kind(p) == CP_STAR) {
+        cp_type *ptr = cp_syntype(p, CP_T_POINTER, p->pos);
+        cp_next(p);
+        ptr->base = t;
+        for (;;) {
+            i32 k = cp_kind(p);
+            if (k == CP_K_CONST) ptr->quals |= CP_Q_CONST;
+            else if (k == CP_K_VOLATILE) ptr->quals |= CP_Q_VOLATILE;
+            else if (k == CP_K_RESTRICT) ptr->quals |= CP_Q_RESTRICT;
+            else break;
+            cp_next(p);
+        }
+        t = ptr;
+    }
+    n->type = t;
+    n->ty = cp_resolve(p, t);
+    n->attrs = sp.attrs;
+    cp_finish(p, n);
+    return n;
+}
+
+// One declaration without ';': "int i = 0" in "for (int i = 0; ...)".
+static cp_node *cp_xvar(cp_parser *p)
+{
+    cp_node *decl = cp_newnode(p, CP_D_DECL, p->pos);
+    cp_specs sp = cp_parsespecs(p);
+    if (!sp.any) cp_fail(p, "expected a declaration");
+    decl->flags = sp.storage;
+    decl->type = sp.type;
+    decl->attrs = sp.attrs;
+    cp_node *d = cp_newdeclarator(p, sp.type);
+    if (!d->text.len) cp_fail(p, "expected a name");
+    d->ty = cp_resolve(p, d->type);
+    cp_declare(p, d, sp.storage, 0, 0);
+    if (cp_accept(p, CP_ASSIGN)) {
+        d->a = cp_initializer(p);
+        if ((sp.type->kind == CP_T_AUTOTYPE || (sp.type->kind == CP_T_IMPLICIT &&
+             (sp.storage & CP_SC_AUTO))) && d->type == sp.type && d->a->ty) {
+            d->ty = cp_decay(p, d->a->ty);
+            if (d->sym) d->sym->ty = d->ty;
+        }
+        if (d->sym) {
+            d->sym->flags |= CP_YF_WRITTEN | CP_YF_DEFINED;
+            d->sym->def = d;
+        }
+    }
+    cp_finish(p, d);
+    decl->list = d;
+    cp_finish(p, decl);
+    return decl;
+}
+
+static void cp_xfailword(cp_parser *p, cp_node *n, cp_token *want)
+{
+    cp_str m = cp_concat(p->mem, S("expected '"), want->text);
+    m = cp_concat(p->mem, m, S("' in "));
+    m = cp_concat(p->mem, m, n->text);
+    cp_fail(p, cp_concat(p->mem, m, S("\0")).data);
+}
+
+// Match pattern tokens, appending the captures to n->list.
+// Parse one capture word into a, a CP_X_ARG. stop is the pattern's
+// literal that follows, if any; rhs the precedence of an infix
+// operator's right operand.
+static void cp_xcapture(cp_parser *p, cp_node *a, cp_str w, cp_token *stop, i32 rhs)
+{
+    cp_node head = {0};
+    cp_node *lt = &head;
+    cp_token *savestop = p->xstop;
+    p->xstop = stop && stop->kind == CP_IDENT ? stop : 0;
+    if (cp_equals(w, S("expr"))) {
+        a->a = rhs ? cp_binary(p, rhs) : cp_assignexpr(p);
+    } else if (cp_equals(w, S("type"))) {
+        // before "(" or "[" in the pattern, a type without suffixes:
+        // in "lambda $type ($params)", int (int v) is not one type
+        b32 bare = stop && (stop->kind == CP_LPAREN || stop->kind == CP_LBRACK);
+        a->a = bare ? cp_xbaretype(p) : cp_parsetypename(p);
+    } else if (cp_equals(w, S("name")) || cp_equals(w, S("newtype"))) {
+        a->a = cp_xname(p, w.data[0] == 'n' && w.data[1] == 'e');
+    } else if (cp_equals(w, S("stmt"))) {
+        a->a = cp_stmt(p);
+    } else if (cp_equals(w, S("block"))) {
+        if (cp_kind(p) != CP_LBRACE) cp_fail(p, "expected '{'");
+        a->a = cp_compound(p, 1);
+    } else if (cp_equals(w, S("decl"))) {
+        a->a = cp_declaration(p, p->curfunc ? 1 : 0);
+    } else if (cp_equals(w, S("var"))) {
+        a->a = cp_xvar(p);
+    } else if (cp_equals(w, S("params"))) {
+        // "int a, char *b", "void", or nothing
+        if (cp_kind(p) == CP_K_VOID && p->toks[p->pos+1].kind == CP_RPAREN) {
+            cp_next(p);
+        } else if (!cp_xstop(p, stop)) {
+            do lt = lt->next = cp_xvar(p); while (cp_accept(p, CP_COMMA));
+        }
+    } else if (cp_equals(w, S("tokens"))) {
+        i32 depth = 0;
+        while (cp_kind(p) != CP_EOF) {
+            i32 k = cp_kind(p);
+            if (depth == 0 && stop && cp_xlit(cp_tok(p), stop)) break;
+            if (k == CP_LPAREN || k == CP_LBRACK || k == CP_LBRACE) depth++;
+            if (k == CP_RPAREN || k == CP_RBRACK || k == CP_RBRACE) {
+                if (depth == 0) break;
+                depth--;
+            }
+            if (depth == 0 && k == CP_SEMI && !stop) break;
+            cp_next(p);
+        }
+    } else if (!cp_xstop(p, stop)) {  // the lists
+        b32 types = cp_equals(w, S("types"));
+        b32 exprs = cp_equals(w, S("exprs"));
+        for (;;) {
+            cp_node *item = exprs ? cp_assignexpr(p) :
+                            types ? cp_parsetypename(p) :
+                            cp_xname(p, cp_equals(w, S("newtypes")));
+            lt = lt->next = item;
+            // after a comma, another item only if one can start there:
+            // "$exprs, $types" splits at the first type
+            if (cp_kind(p) != CP_COMMA) break;
+            i32 k = p->toks[p->pos+1].kind;
+            b32 more = exprs ? !cp_istypestart(p, p->pos+1) :
+                       types ? cp_istypestart(p, p->pos+1) :
+                       k == CP_IDENT;
+            if (!more && stop && cp_xlit(cp_tok(p), stop)) break;
+            cp_next(p);
+        }
+    }
+    p->xstop = savestop;
+    a->list = head.next;
+    if (a->a) a->ty = a->a->kind == CP_D_DECL && a->a->list ? a->a->list->ty : a->a->ty;
+    cp_finish(p, a);
+    if (p->pos == a->tok) a->endtok = a->tok;  // captured nothing
+}
+
+// The literal a pattern element starts with, if it is one.
+static cp_token *cp_xfirstlit(cp_xel *e)
+{
+    return e && !e->nalts && !cp_xisword(e->tok) ? e->tok : 0;
+}
+
+static void cp_xmatchel(cp_parser *p, cp_node *n, cp_xel *e, cp_node **holders,
+                        cp_token *follow, i32 rhs)
+{
+    for (; e; e = e->next) {
+        cp_token *stop = e->next ? cp_xfirstlit(e->next) : follow;
+        if (e->nalts) {
+            i32 count = 0;
+            for (;;) {
+                cp_xel *alt = 0;
+                b32 found = 0;
+                for (i32 i = 0; i < e->nalts && !found; i++) {
+                    if (cp_xcanstartel(p, p->pos, e->alts[i])) {
+                        alt = e->alts[i];
+                        found = 1;
+                    }
+                }
+                b32 must = e->how == 0 || (e->how == '+' && !count);
+                if (!found) {
+                    if (!must) break;
+                    if (e->nalts > 1) cp_fail(p, "unexpected token in extension");
+                    alt = e->alts[0];  // to report what is missing
+                }
+                i32 before = p->pos;
+                cp_xmatchel(p, n, alt, holders, stop, 0);
+                count++;
+                if (e->how == 0 || e->how == '?' || p->pos == before) break;
+            }
+            continue;
+        }
+        if (!cp_xisword(e->tok)) {
+            if (!cp_xlit(cp_tok(p), e->tok)) cp_xfailword(p, n, e->tok);
+            cp_next(p);
+            continue;
+        }
+        cp_node *h = holders[e->num];
+        cp_node *a = e->rep ? cp_newnode(p, CP_X_ARG, p->pos) : h;
+        a->tok = p->pos;
+        a->text = h->text;
+        a->ival = h->ival;
+        cp_xcapture(p, a, h->text, stop, rhs && !e->next ? rhs : 0);
+        if (e->rep) {
+            // one more of a repeated capture: the node, or the CP_X_ARG
+            // holding a list or tokens
+            cp_node *item = a->a ? a->a : a;
+            cp_node **t = &h->list;
+            while (*t) t = &(*t)->next;
+            *t = item;
+            if (!h->a && h->endtok <= h->tok) h->tok = a->tok;
+            if (a->endtok > a->tok) h->endtok = a->endtok;
+            h->ty = h->ty ? h->ty : a->ty;
+        }
+    }
+}
+
+// Match a compiled pattern after the keyword, adding a CP_X_ARG for each
+// capture word to n->list, numbered on from those already there.
+static void cp_xrun(cp_parser *p, cp_node *n, cp_xel *seq, cp_token **words, i32 nwords, i32 rhs)
+{
+    cp_node **tail = &n->list;
+    i32 base = 0;
+    while (*tail) {
+        tail = &(*tail)->next;
+        base++;
+    }
+    cp_node **holders = cp_new(p->mem, nwords + 1, cp_node *);
+    for (i32 i = 1; i <= nwords; i++) {
+        cp_node *h = cp_newnode(p, CP_X_ARG, p->pos);
+        h->text = cp_span(words[i]->text.data+1, words[i]->text.data+words[i]->text.len);
+        h->ival = base + i;
+        h->endtok = h->tok;  // empty until matched
+        holders[i] = h;
+        *tail = h;
+        tail = &h->next;
+    }
+    cp_xmatchel(p, n, seq, holders, 0, rhs);
+}
+
+static cp_node *cp_xparse(cp_parser *p, cp_xpat *x, i32 kind)
+{
+    cp_node *n = cp_newnode(p, kind, p->pos);
+    n->text = cp_tok(p)->text;
+    n->ext = x->ext;
+    cp_next(p);
+    cp_enter(p);
+    cp_scope *savexscope = p->xscope;
+    p->xscope = p->scope;
+    if (x->scoped) cp_pushscope(p);
+    cp_xrun(p, n, x->seq, x->words, x->nwords, 0);
+    cp_finish(p, n);
+    if (x->ext->parse) {
+        x->ext->parse((cp_xparser *)p, n, x->ext->ctx);
+        cp_finish(p, n);
+    }
+    if (x->scoped) cp_popscope(p);
+    p->xscope = savexscope;
+    p->depth--;
+    if (kind == CP_E_EXT) n->eflags |= CP_EF_SIDEEFFECT;
+    if (x->ext->where == CP_X_TYPE && !n->ty) {
+        n->ty = cp_xopaque(p, n->text);
+        n->ty->flags |= CP_TF_PENDING;
+    }
+    return n;
+}
+
+// An operator extension, its left operand parsed already.
+static cp_node *cp_xparseop(cp_parser *p, cp_xpat *x, cp_node *left)
+{
+    cp_node *n = cp_newnode(p, CP_E_EXT, left->tok);
+    n->text = cp_tok(p)->text;
+    n->ext = x->ext;
+    cp_node *a = cp_newnode(p, CP_X_ARG, left->tok);
+    a->text = S("expr");
+    a->ival = 1;
+    a->a = left;
+    a->ty = left->ty;
+    a->endtok = left->endtok;
+    n->list = a;
+    cp_next(p);
+    cp_enter(p);
+    cp_scope *savexscope = p->xscope;
+    p->xscope = p->scope;
+    if (x->scoped) cp_pushscope(p);
+    cp_xrun(p, n, x->seq, x->words, x->nwords, x->infix ? x->prec + 1 : 0);
+    cp_finish(p, n);
+    if (x->ext->parse) {
+        x->ext->parse((cp_xparser *)p, n, x->ext->ctx);
+        cp_finish(p, n);
+    }
+    if (x->scoped) cp_popscope(p);
+    p->xscope = savexscope;
+    p->depth--;
+    n->eflags |= CP_EF_SIDEEFFECT;
+    return n;
+}
+
+cp_node *cp_arg(cp_node *ext, int32_t n)
+{
+    if (!ext) return 0;
+    for (cp_node *a = ext->list; a; a = a->next) {
+        if (a->kind != CP_X_ARG || a->ival != n) continue;
+        if (a->a) return a->a;
+        if (a->list) return a->list;
+        return cp_equals(a->text, S("tokens")) ? a : 0;
+    }
+    return 0;
+}
+
+int32_t cp_nargs(cp_node *ext)
+{
+    i32 n = 0;
+    for (cp_node *a = ext ? ext->list : 0; a; a = a->next) n += a->kind == CP_X_ARG;
+    return n;
+}
+
+int32_t cp_xpeek(cp_xparser *x, char const *token)
+{
+    cp_parser *p = (cp_parser *)x;
+    i32 n = 0;
+    cp_token *t = cp_xlex(p, token, &n);
+    return n == 1 && cp_xlit(cp_tok(p), t);
+}
+
+int32_t cp_xaccept(cp_xparser *x, char const *token)
+{
+    if (!cp_xpeek(x, token)) return 0;
+    cp_next((cp_parser *)x);
+    return 1;
+}
+
+void cp_xmatch(cp_xparser *x, cp_node *self, char const *pattern)
+{
+    cp_parser *p = (cp_parser *)x;
+    i32 n = 0;
+    cp_token *t = cp_xlex(p, pattern, &n);
+    cp_token **words = 0;
+    i32 nwords = 0;
+    cp_str why = {0};
+    cp_xel *seq = cp_xcompile(p, t, n, &words, &nwords, &why);
+    if (why.len) cp_fail(p, cp_concat(p->mem, why, S("\0")).data);
+    cp_xrun(p, self, seq, words, nwords, 0);
+    cp_finish(p, self);
+}
+
+void cp_xerror(cp_xparser *x, char const *msg)
+{
+    cp_parser *p = (cp_parser *)x;
+    cp_fail(p, cp_concat(p->mem, cp_cstr((char *)msg), S("\0")).data);
+}
+
+void cp_xwarn(cp_xparser *x, cp_node *n, char const *msg)
+{
+    cp_parser *p = (cp_parser *)x;
+    cp_warn(p, n ? n->tok : p->pos, cp_cstr((char *)msg));
+}
+
+void cp_xdeclare(cp_xparser *x, cp_str name, cp_type *type, int32_t kind)
+{
+    cp_parser *p = (cp_parser *)x;
+    if (!name.len) return;
+    cp_scope *save = p->scope;
+    if (p->xscope) p->scope = p->xscope;
+    cp_sym *s = cp_newsym(p, cp_copy(p->mem, name), kind);
+    s->ty = type ? type : p->errtype;
+    s->flags |= CP_YF_DEFINED;
+    if (kind == CP_SYM_VAR || kind == CP_SYM_FUNC) {
+        s->linkage = p->scope->depth ? CP_LINK_NONE : CP_LINK_EXTERNAL;
+        if (!p->scope->depth) s->flags |= CP_YF_STATICDUR;
+    }
+    cp_bindname(p, s->name, s);
+    p->scope = save;
+}
+
+void cp_xdefine(cp_xparser *x, cp_ext *e)
+{
+    cp_xdefine1((cp_parser *)x, e);
+}
+
+cp_type *cp_xtype(cp_xparser *x, char const *name)
+{
+    cp_parser *p = (cp_parser *)x;
+    i32 n = 0;
+    cp_token *t = cp_xlex(p, name, &n);
+    if (n == 2 && (t[0].kind == CP_K_STRUCT || t[0].kind == CP_K_UNION || t[0].kind == CP_K_ENUM)) {
+        cp_sym *s = cp_lookuptag(p, t[1].text, 0);
+        return s ? s->ty : 0;
+    }
+    if (n == 1 && t[0].kind == CP_IDENT) {
+        cp_sym *s = cp_lookupt(p, &t[0]);
+        return s && s->kind == CP_SYM_TYPEDEF ? s->ty : 0;
+    }
+    // builtin keywords: resolve them as declaration specifiers would
+    i32 bits = 0;
+    cp_type tmp = {0};
+    for (i32 i = 0; i < n; i++) {
+        switch (t[i].kind) {
+        case CP_K_VOID:     bits |= CP_B_VOID; break;
+        case CP_K_CHAR:     bits |= CP_B_CHAR; break;
+        case CP_K_SHORT:    bits |= CP_B_SHORT; break;
+        case CP_K_INT:      bits |= CP_B_INT; break;
+        case CP_K_LONG:     bits |= (bits & CP_B_LONG) ? CP_B_LONGLONG : CP_B_LONG; break;
+        case CP_K_SIGNED:   bits |= CP_B_SIGNED; break;
+        case CP_K_UNSIGNED: bits |= CP_B_UNSIGNED; break;
+        case CP_K_FLOAT:    bits |= CP_B_FLOAT; break;
+        case CP_K_DOUBLE:   bits |= CP_B_DOUBLE; break;
+        case CP_K_BOOL:     bits |= CP_B_BOOL; break;
+        default:            return 0;
+        }
+    }
+    if (!bits) return 0;
+    tmp.kind = CP_T_BUILTIN;
+    tmp.bits = bits;
+    cp_resolvebase(p, &tmp);
+    return tmp.sem;
+}
+
+cp_type *cp_xpointer(cp_xparser *x, cp_type *to)
+{
+    cp_parser *p = (cp_parser *)x;
+    return cp_ptrto(p, to ? to : p->errtype);
+}
+
+cp_unit *cp_xunit(cp_xparser *x)
+{
+    return ((cp_parser *)x)->u;
+}
+
+void *cp_xalloc(cp_xparser *x, ptrdiff_t size)
+{
+    return cp_alloc(((cp_parser *)x)->mem, size > 0 ? size : 1, 1, 16);
+}
+
+char *cp_xfmt(cp_xparser *x, char const *fmt, ...)
+{
+    cp_parser *p = (cp_parser *)x;
+    va_list ap;
+    va_start(ap, fmt);
+    cp_str r = {0};
+    for (char const *f = fmt ? fmt : ""; *f; f++) {
+        if (*f == '%' && f[1]) {
+            f++;
+            if (*f == 's') {
+                char *a = va_arg(ap, char *);
+                if (a) r = cp_concat(p->mem, r, cp_cstr(a));
+            } else if (*f == 'S') {
+                r = cp_concat(p->mem, r, va_arg(ap, cp_str));
+            } else if (*f == 'd') {
+                char tmp[24];
+                i32 n = 0, v = va_arg(ap, int);
+                u32 u = v < 0 ? -(u32)v : (u32)v;
+                do tmp[23 - n++] = (char)('0' + u%10); while (u /= 10);
+                if (v < 0) tmp[23 - n++] = '-';
+                r = cp_concat(p->mem, r, cp_span(tmp + 24 - n, tmp + 24));
+            } else {
+                r = cp_concat(p->mem, r, cp_span((char *)f, (char *)f + 1));
+            }
+        } else {
+            char const *e = f;
+            while (e[1] && e[1] != '%') e++;
+            r = cp_concat(p->mem, r, cp_span((char *)f, (char *)e + 1));
+            f = e;
+        }
+    }
+    va_end(ap);
+    return cp_concat(p->mem, r, S("\0")).data;
+}
+
+
 static cp_node *cp_external(cp_parser *p)
 {
     i32 tok = p->pos;
@@ -8955,6 +11229,8 @@ static cp_node *cp_external(cp_parser *p)
         cp_finish(p, n);
         return n;
     }
+    cp_xpat *x = cp_xat(p, p->pos, CP_X_DECL);
+    if (x) return cp_xparse(p, x, CP_D_EXT);
     return cp_declaration(p, 0);  // includes K&R implicit int
 }
 
@@ -8983,6 +11259,10 @@ static i32 cp_sync(cp_parser *p, i32 start)
     return i > start ? i : start + 1;
 }
 
+typedef void (*cp_fullvisit)(void *ctx, cp_node *n, cp_node *parent);
+static void cp_fullwalk(cp_node *n, cp_node *parent, cp_fullvisit fn, void *ctx, i32 depth);
+static void cp_setparent(void *ctx, cp_node *n, cp_node *parent);
+
 static void cp_parseunit(cp_parser *p)
 {
     jmp_buf jb;
@@ -9010,6 +11290,7 @@ static void cp_parseunit(cp_parser *p)
             if (p->dtail) p->dtail->next = e; else p->u->decls = e;
             p->dtail = e;
             p->pos = stop;
+            cp_fullwalk(e, 0, cp_setparent, 0, 0);
             continue;
         }
         cp_applypragmas(p);
@@ -9017,6 +11298,7 @@ static void cp_parseunit(cp_parser *p)
         cp_node *n = cp_external(p);
         if (p->dtail) p->dtail->next = n; else p->u->decls = n;
         p->dtail = n;
+        cp_fullwalk(n, 0, cp_setparent, 0, 0);  // while it is in cache
     }
 }
 
@@ -9087,6 +11369,7 @@ cp_unit *cp_parse(cp_arena *arena, cp_str src, cp_str filename, cp_config *cfg)
     pp->ls.ctail = &pp->ls.chead;
     pp->ls.internfile = cp_internfile;
     pp->ls.ctx = pp;
+    pp->ls.ids = &pp->ids;
     pp->pragmatail = &pp->pragmas;
     pp->includetail = &pp->includes;
     pp->skiptail = &pp->skips;
@@ -9119,9 +11402,9 @@ cp_unit *cp_parse(cp_arena *arena, cp_str src, cp_str filename, cp_config *cfg)
         pp->predefs = 1;
         pp->ls.keepcomments = 0;
         cp_str bi = {(char *)cp_builtinpredefs, (iz)sizeof(cp_builtinpredefs)-1};
-        cp_ppmain(pp, cp_lexfile(&pp->ls, bi, predeffile));
+        cp_pprun(pp, bi, predeffile);
         if (cfg && cfg->predefs.len) {
-            cp_ppmain(pp, cp_lexfile(&pp->ls, cfg->predefs, predeffile));
+            cp_pprun(pp, cfg->predefs, predeffile);
         }
         pp->predefs = 0;
         pp->ls.keepcomments = 1;
@@ -9133,7 +11416,7 @@ cp_unit *cp_parse(cp_arena *arena, cp_str src, cp_str filename, cp_config *cfg)
         pp->predefs = 1;
         pp->noinclude = 1;
         pp->ls.keepcomments = 0;
-        cp_ppmain(pp, cp_lexfile(&pp->ls, cfg->predefs, predeffile));
+        cp_pprun(pp, cfg->predefs, predeffile);
         pp->predefs = 0;
         pp->noinclude = 0;
         pp->ls.keepcomments = 1;
@@ -9141,41 +11424,62 @@ cp_unit *cp_parse(cp_arena *arena, cp_str src, cp_str filename, cp_config *cfg)
     }
     pp->nopp = cfg && cfg->nopp;
     pp->depth = 1;
-    cp_ppmain(pp, cp_lexfile(&pp->ls, pp->files[mainfile].src, mainfile));
+    {
+        // the output, as long as the main file has tokens at a guess
+        // (only what is used is ever touched)
+        iz guess = pp->files[mainfile].src.len / 4;
+        iz room = (arena->end - arena->beg) / 4 / (iz)sizeof(cp_token);
+        if (guess > room) guess = room;
+        if (guess > 4096 && guess < 1<<30) {
+            pp->capout = (i32)guess;
+            pp->otoks = (cp_token *)cp_allocraw(&mem, guess, (iz)sizeof(cp_token), (iz)cp_alignof(cp_token));
+            pp->onames = (cp_name **)cp_allocraw(&mem, guess, (iz)sizeof(cp_name *), (iz)cp_alignof(cp_name *));
+        }
+    }
+    cp_pprun(pp, pp->files[mainfile].src, mainfile);
     for (cp_cond *c = pp->cond; c; c = c->next) {
         cp_diag(diags, 0, -1, c->file, c->line, 1, cp_cstr("unterminated conditional directive"));
     }
     cp_sdcckw(pp, &kw);
+    cp_c23kw(pp, &kw);
 
     // ---- tokens
     {
         i32 n = pp->nout;
-        cp_token *toks = cp_new(&mem, n+1, cp_token);
-        i32 i = 0;
-        cp_pptok *last = 0;
-        for (cp_pptok *t = pp->outhead; t && i < n; t = t->next, i++) {
-            cp_token *d = &toks[i];
-            d->text = t->text;
-            d->kind = t->kind == CP_IDENT ? cp_keyword(kw, t->text) : t->kind;
-            d->flags = t->flags;
-            d->line = t->line;
-            d->col = t->col;
-            d->file = t->file;
-            d->exp = t->exp;
-            d->macro = t->macro;
-            d->doc = t->doc;
-            if (t->kind == CP_OTHER && t->text.len && (t->text.data[0] == '"' || t->text.data[0] == '\'')) {
-                // a raw token run (attribute, asm, error region) would
-                // print it, and the stray quote would swallow what follows
-                cp_diag(diags, 0, i, t->file, t->line, t->col, cp_cstr("missing terminating quote"));
-            }
-            last = t;
+        if (!pp->otoks) {
+            pp->otoks = cp_new(&mem, 1, cp_token);
+            pp->onames = cp_new(&mem, 1, cp_name *);
+            pp->capout = 1;
         }
-        toks[n].kind = CP_EOF;
-        toks[n].flags = CP_TF_BOL;
-        toks[n].file = mainfile;
-        toks[n].line = last ? last->line + 1 : 1;
-        toks[n].text = cp_span(src.data + src.len, src.data + src.len);
+        cp_token *toks = pp->otoks;
+        for (i32 i = 0; i < n; i++) {
+            if (toks[i].kind != CP_IDENT) continue;
+            cp_name *id = pp->onames[i];
+            if (!id) {
+                toks[i].kind = cp_keyword(kw, toks[i].text);
+                continue;
+            }
+            if (!id->kwknown) {
+                id->kw = cp_keyword(kw, id->name);
+                id->kwknown = 1;
+            }
+            toks[i].kind = id->kw;
+        }
+        for (i32 k = 0; k < pp->nbadquotes; k++) {
+            // a raw token run (attribute, asm, error region) would
+            // print it, and the stray quote would swallow what follows
+            cp_token *t = &toks[pp->badquotes[k]];
+            i32 file = t->file, line = t->line;
+            cp_diag(diags, 0, pp->badquotes[k], file, line, t->col, cp_cstr("missing terminating quote"));
+        }
+        cp_token *d = &toks[n];
+        cp_token zero = {0};
+        *d = zero;
+        d->kind = CP_EOF;
+        d->flags = CP_TF_BOL;
+        d->file = mainfile;
+        d->line = n ? toks[n-1].line + 1 : 1;
+        d->text = cp_span(src.data + src.len, src.data + src.len);
         u->toks = toks;
         u->ntoks = n + 1;
     }
@@ -9196,9 +11500,13 @@ cp_unit *cp_parse(cp_arena *arena, cp_str src, cp_str filename, cp_config *cfg)
     p->diags = diags;
     p->toks = u->toks;
     p->ntoks = (i32)u->ntoks;
+    p->ids = &pp->ids;
+    p->names = pp->onames;
     p->target = u->target;
     p->gototail = &p->gotos;
     cp_inittypes(p);
+    p->kw = kw;
+    for (i32 i = 0; cfg && i < cfg->nexts; i++) cp_xdefine1(p, &cfg->exts[i]);
     cp_pushscope(p);  // builtins
     {
         // __builtin_va_list
@@ -9247,6 +11555,11 @@ cp_unit *cp_parse(cp_arena *arena, cp_str src, cp_str filename, cp_config *cfg)
     p->scope->depth = 0;
     builtinscope->depth = 0;
     cp_parseunit(p);
+    u->cfg_ = cfg;
+    u->xkeys_ = p->xkeys;
+    u->xops_ = p->xops;
+    u->xnodes_ = p->xnodes;
+    u->nxnodes_ = p->nxnodes;
 
 finish:
     pp = ppv;
@@ -9294,6 +11607,7 @@ typedef struct {
     b32      check;      // emit type assertions (cp_print_checked)
     cp_attr *nameattrs;  // printed after the next declarator name
     i32      widthpass;  // 1: attributes before a bit-field width, 2: after
+    b32      typedefs;   // name records by a file-scope typedef if one
 } cp_out;
 
 static void cp_putc(cp_out *o, char c)
@@ -9568,6 +11882,21 @@ static void cp_pbase(cp_out *o, cp_type *t)
     case CP_T_STRUCT:
     case CP_T_UNION:
     case CP_T_ENUM:
+        if (sem && o->typedefs) {
+            // a typedef's name where there is one: FILE, not struct _IO_FILE
+            cp_sym *td = 0;
+            for (cp_sym *y = o->u ? o->u->syms : 0; y && !td; y = y->next) {
+                if (y->kind == CP_SYM_TYPEDEF && y->depth == 0 && y->ty == t->unqual &&
+                    !(y->flags & CP_YF_IMPLICIT)) {
+                    td = y;
+                }
+            }
+            if (td) {
+                cp_sp(o);
+                cp_tk(o, td->name);
+                break;
+            }
+        }
         if (!sem) cp_pbits(o, t->bits);
         cp_sp(o);
         cp_tkc(o, t->kind == CP_T_STRUCT ? "struct" : t->kind == CP_T_UNION ? "union" : "enum");
@@ -9621,6 +11950,10 @@ static void cp_pbase(cp_out *o, cp_type *t)
     case CP_T_AUTOTYPE:
         cp_sp(o);
         cp_tkc(o, "__auto_type");
+        break;
+    case CP_T_EXT:
+        cp_sp(o);
+        if (t->expr) cp_ptoks(o, t->expr->tok, t->expr->endtok, 0);
         break;
     case CP_T_VECTOR:
         cp_pbase(o, t->base);
@@ -9820,6 +12153,10 @@ static void cp_pdeclarator1(cp_out *o, cp_node *d, cp_type *base, b32 moveattrs)
 
 static void cp_pdecl(cp_out *o, cp_node *n, b32 semi)
 {
+    if (n->kind == CP_D_EXT) {
+        cp_ptoks(o, n->tok, n->endtok, 1);
+        return;
+    }
     if (n->kind == CP_D_STATICASSERT) {
         cp_tk(o, o->u->toks[n->tok].text);
         cp_tkc(o, "(");
@@ -10048,6 +12385,10 @@ static void cp_pexpr(cp_out *o, cp_node *n, i32 prec)
     } break;
     case CP_E_INITLIST:
         cp_pinitlist(o, n);
+        break;
+    case CP_E_EXT:
+        cp_sp(o);
+        cp_ptoks(o, n->tok, n->endtok, 0);
         break;
     case CP_E_BLOCK: {
         cp_tkc(o, "^");
@@ -10343,6 +12684,9 @@ static void cp_pstmt1(cp_out *o, cp_node *n)
         cp_sp(o);
     }
     switch (n->kind) {
+    case CP_D_ERROR:  // a block item that did not parse: as written
+        cp_ptoks(o, n->tok, (i32)n->ival, 1);
+        break;
     case CP_S_COMPOUND:
         cp_tkc(o, "{");
         o->indent++;
@@ -10389,6 +12733,11 @@ static void cp_pstmt1(cp_out *o, cp_node *n)
         break;
     case CP_S_SWITCH:
     case CP_S_WHILE:
+        if (n->kind == CP_S_WHILE && (n->flags & CP_NF_MACROLOOP)) {
+            cp_pexpr(o, n->a, 1);
+            cp_pbody(o, n->b);
+            break;
+        }
         cp_tkc(o, n->kind == CP_S_SWITCH ? "switch" : "while");
         cp_puts(o, S(" ("));
         cp_pexpr(o, n->a, 1);
@@ -10504,6 +12853,10 @@ static void cp_pstmt1(cp_out *o, cp_node *n)
         cp_ptoks(o, n->tok, (i32)n->ival, 1);
         cp_putc(o, '\n');
         cp_ind(o);
+        break;
+    case CP_S_EXT:
+    case CP_D_EXT:
+        cp_ptoks(o, n->tok, n->endtok, 1);
         break;
     case CP_S_TRY:
         cp_tkc(o, "__try");
@@ -10836,12 +13189,12 @@ cp_str cp_nodename(int32_t kind)
         "MEMBER", "POSTFIX", "UNARY", "LABELADDR", "SIZEOF", "ALIGNOF",
         "CAST", "COMPOUNDLIT", "BINARY", "ASSIGN", "COND", "COMMA",
         "GENERIC", "ASSOC", "STMTEXPR", "TYPEARG", "INITLIST", "INIT",
-        "DFIELD", "DINDEX", "BLOCK", "COMPOUND", "EXPR", "IF", "SWITCH",
+        "DFIELD", "DINDEX", "BLOCK", "EXTEXPR", "COMPOUND", "EXPR", "IF", "SWITCH",
         "WHILE", "DO", "FOR", "GOTO", "GOTOPTR", "CONTINUE", "BREAK",
         "RETURN", "LABEL", "CASE", "DEFAULT", "NULL", "ASM", "ASMOPERAND",
         "MSASM", "TRY", "EXCEPT", "FINALLY", "LEAVE", "ATTRSTMT",
-        "LOCALLABEL", "DECL", "DECLARATOR", "FUNC", "ENUMERATOR",
-        "STATICASSERT", "EMPTY", "ERROR",
+        "LOCALLABEL", "EXTSTMT", "DECL", "DECLARATOR", "FUNC", "ENUMERATOR",
+        "STATICASSERT", "EMPTY", "ERROR", "EXTDECL", "ARG",
     };
     if (kind >= 0 && kind < CP_NNODEKINDS && names[kind]) return cp_cstr((char *)names[kind]);
     return S("?");
@@ -11121,32 +13474,74 @@ int32_t cp_enumconsts(cp_arena *a, cp_type *t, cp_enumconst **out)
     return n;
 }
 
-// Returns -1 when the walk is to stop.
-static i32 cp_walk1(cp_node *n, cp_node *parent, cp_visitor visit, void *ctx, i32 depth)
+// Returns -1 when the walk is to stop. With all, also the nodes inside
+// types and annotations, as cp_fullwalk visits them.
+static i32 cp_walk1(cp_node *n, cp_node *parent, cp_visitor visit, void *ctx, i32 depth, b32 all);
+
+static i32 cp_walkattrs1(cp_attr *a, cp_node *owner, cp_visitor visit, void *ctx, i32 depth)
+{
+    for (; a; a = a->next) {
+        if (a->ext && cp_walk1(a->ext, owner, visit, ctx, depth+1, 1) < 0) return -1;
+    }
+    return 1;
+}
+
+static i32 cp_walktype1(cp_type *t, cp_type *stop, cp_node *owner, cp_visitor visit, void *ctx, i32 depth)
+{
+    for (; t && t != stop && t->sem != t && depth < CPARSE_MAXDEPTH*4; t = t->base, depth++) {
+        if (cp_walkattrs1(t->attrs, owner, visit, ctx, depth) < 0) return -1;
+        cp_node *list = 0, *one = 0;
+        switch (t->kind) {
+        case CP_T_EXT: one = t->expr; break;
+        case CP_T_STRUCT: case CP_T_UNION: case CP_T_ENUM:
+            if (t->flags & CP_TF_BODY) list = t->members;
+            break;
+        case CP_T_FUNC: list = t->params; break;
+        default: one = t->expr;
+        }
+        if (one && cp_walk1(one, owner, visit, ctx, depth+1, 1) < 0) return -1;
+        for (cp_node *m = list; m; m = m->next) {
+            if (cp_walk1(m, owner, visit, ctx, depth+1, 1) < 0) return -1;
+        }
+    }
+    return 1;
+}
+
+static i32 cp_walk1(cp_node *n, cp_node *parent, cp_visitor visit, void *ctx, i32 depth, b32 all)
 {
     if (!n || depth > CPARSE_MAXDEPTH*4) return 1;
     i32 r = visit(ctx, n, parent);
     if (r < 0) return -1;
     if (r == 0) return 1;
+    if (all) {
+        if (cp_walkattrs1(n->attrs, n, visit, ctx, depth) < 0) return -1;
+        cp_type *stop = n->kind == CP_D_DECLARATOR && parent ? parent->type : 0;
+        if (n->type && cp_walktype1(n->type, stop, n, visit, ctx, depth+1) < 0) return -1;
+    }
     cp_node *kids[] = {n->a, n->b, n->c, n->d};
     for (iz i = 0; i < cp_countof(kids); i++) {
-        if (cp_walk1(kids[i], n, visit, ctx, depth+1) < 0) return -1;
+        if (cp_walk1(kids[i], n, visit, ctx, depth+1, all) < 0) return -1;
     }
     for (cp_node *k = n->list; k; k = k->next) {
-        if (cp_walk1(k, n, visit, ctx, depth+1) < 0) return -1;
+        if (cp_walk1(k, n, visit, ctx, depth+1, all) < 0) return -1;
     }
     return 1;
 }
 
 void cp_walk(cp_node *root, cp_visitor visit, void *ctx)
 {
-    if (visit) cp_walk1(root, 0, visit, ctx, 0);
+    if (visit) cp_walk1(root, 0, visit, ctx, 0, 0);
+}
+
+void cp_walkall(cp_node *root, cp_visitor visit, void *ctx)
+{
+    if (visit) cp_walk1(root, root ? root->parent : 0, visit, ctx, 0, 1);
 }
 
 void cp_walkunit(cp_unit *u, cp_visitor visit, void *ctx)
 {
     for (cp_node *d = u && visit ? u->decls : 0; d; d = d->next) {
-        if (cp_walk1(d, 0, visit, ctx, 0) < 0) return;
+        if (cp_walk1(d, 0, visit, ctx, 0, 0) < 0) return;
     }
 }
 
@@ -11182,9 +13577,24 @@ cp_type *cp_target(cp_type *t)
     return 0;
 }
 
+static b32 cp_pending(cp_type *t, i32 depth)
+{
+    for (; t && depth < 64; t = t->base, depth++) {
+        if (t->sem && t->sem != t) t = t->sem;
+        if (t->flags & CP_TF_PENDING) return 1;
+        for (i32 i = 0; t->kind == CP_T_FUNC && i < t->nargs; i++) {
+            if (cp_pending(t->args[i], depth+1)) return 1;
+        }
+    }
+    return 0;
+}
+
 int32_t cp_typeis(cp_type *t, int32_t what)
 {
     if (!t) return 0;
+    if ((what & CP_IS_PENDING) && !cp_pending(t, 0)) return 0;
+    what &= ~CP_IS_PENDING;
+    if (!what) return 1;
     cp_type *q = t->sem ? t->sem : t;  // keeps qualifiers
     cp_type *s = cp_strip(t);
     b32 isint = cp_isinteger(s);
@@ -11228,6 +13638,13 @@ int32_t cp_typeis(cp_type *t, int32_t what)
     return what != 0;
 }
 
+int32_t cp_sametype(cp_type *a, cp_type *b)
+{
+    a = cp_strip(a);
+    b = cp_strip(b);
+    return a && b && cp_compatible(a, b);
+}
+
 int32_t cp_constint(cp_node *e, int64_t *value)
 {
     if (!e || e->isconst != 1) return 0;
@@ -11249,6 +13666,1561 @@ cp_str cp_errorstr(cp_arena *a, cp_error *e)
         cp_puts(&o, e->msg);
     }
     return cp_outend(a, &o);
+}
+
+// ---- Extensions: tree walking and rewriting
+
+// Visit every node, types included (struct members, array sizes, type
+// extensions), children before parents. A declarator's type is walked
+// only down to its declaration's base type, which the declaration walks.
+static void cp_fullwalkattrs(cp_attr *a, cp_node *owner, cp_fullvisit fn, void *ctx, i32 depth)
+{
+    for (; a; a = a->next) {
+        if (a->ext) cp_fullwalk(a->ext, owner, fn, ctx, depth+1);
+    }
+}
+
+static void cp_fullwalktype(cp_type *t, cp_type *stop, cp_node *owner, cp_fullvisit fn, void *ctx, i32 depth)
+{
+    for (; t && t != stop && depth < CPARSE_MAXDEPTH*4; t = t->base, depth++) {
+        if (cp_issemantic(t)) return;
+        cp_fullwalkattrs(t->attrs, owner, fn, ctx, depth);
+        switch (t->kind) {
+        case CP_T_EXT:
+            cp_fullwalk(t->expr, owner, fn, ctx, depth+1);
+            break;
+        case CP_T_STRUCT: case CP_T_UNION: case CP_T_ENUM:
+            if (t->flags & CP_TF_BODY) {
+                for (cp_node *m = t->members; m; m = m->next) cp_fullwalk(m, owner, fn, ctx, depth+1);
+            }
+            break;
+        case CP_T_FUNC:
+            for (cp_node *d = t->params; d; d = d->next) cp_fullwalk(d, owner, fn, ctx, depth+1);
+            break;
+        default:
+            if (t->expr) cp_fullwalk(t->expr, owner, fn, ctx, depth+1);
+        }
+    }
+}
+
+static void cp_fullwalk(cp_node *n, cp_node *parent, cp_fullvisit fn, void *ctx, i32 depth)
+{
+    if (!n || depth > CPARSE_MAXDEPTH*4) return;
+    cp_fullwalkattrs(n->attrs, n, fn, ctx, depth);
+    if (n->type) {
+        cp_type *stop = n->kind == CP_D_DECLARATOR && parent ? parent->type : 0;
+        cp_fullwalktype(n->type, stop, n, fn, ctx, depth+1);
+    }
+    cp_node *kids[] = {n->a, n->b, n->c, n->d};
+    for (iz i = 0; i < cp_countof(kids); i++) cp_fullwalk(kids[i], n, fn, ctx, depth+1);
+    for (cp_node *k = n->list; k; k = k->next) cp_fullwalk(k, n, fn, ctx, depth+1);
+    fn(ctx, n, parent);
+}
+
+static void cp_setparent(void *ctx, cp_node *n, cp_node *parent)
+{
+    (void)ctx;
+    n->parent = parent;
+}
+
+static cp_node *cp_annotin(cp_attr *a, cp_str key)
+{
+    for (; a; a = a->next) {
+        if (a->ext && cp_equals(a->ext->text, key)) return a->ext;
+    }
+    return 0;
+}
+
+cp_node *cp_annotation(cp_node *n, char const *keyword)
+{
+    cp_str key = cp_cstr((char *)(keyword ? keyword : ""));
+    cp_node *r = 0;
+    for (i32 pass = 0; n && pass < 2 && !r; pass++) {
+        r = cp_annotin(n->attrs, key);
+        for (cp_type *t = n->type; t && !r && !cp_issemantic(t); t = t->base) {
+            r = cp_annotin(t->attrs, key);
+        }
+        // then the declaration a declarator belongs to
+        n = n->kind == CP_D_DECLARATOR && n->parent &&
+            (n->parent->kind == CP_D_DECL || n->parent->kind == CP_D_FUNC) ? n->parent : 0;
+    }
+    return r;
+}
+
+cp_attr *cp_findattr(cp_unit *u, cp_attr *a, char const *name)
+{
+    cp_str want = cp_cstr((char *)(name ? name : ""));
+    for (; u && a; a = a->next) {
+        if (a->ext) {
+            if (cp_equals(a->ext->text, want)) return a;
+            continue;
+        }
+        // the attribute's words: "ns::x" matches [[ns::x(...)]], "x" matches
+        // __attribute__((x)), [[x]] and __declspec(x)
+        for (i32 i = a->beg; i < a->end && i < u->ntoks; i++) {
+            cp_token *t = &u->toks[i];
+            if (t->kind != CP_IDENT && t->kind < CP_K_AUTO) continue;
+            cp_str w = cp_stripunders(t->text);
+            if (cp_equals(w, want) || cp_equals(t->text, want)) return a;
+            // ns::x as three tokens
+            if (i+3 < a->end && u->toks[i+1].kind == CP_COLON && u->toks[i+2].kind == CP_COLON) {
+                cp_str ns = t->text, x = u->toks[i+3].text;
+                if (want.len == ns.len + 2 + x.len &&
+                    cp_equals(cp_span(want.data, want.data + ns.len), ns) &&
+                    want.data[ns.len] == ':' && want.data[ns.len+1] == ':' &&
+                    cp_equals(cp_span(want.data + ns.len + 2, want.data + want.len), x)) {
+                    return a;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+cp_node *cp_ancestor(cp_node *n, int32_t kind)
+{
+    for (n = n ? n->parent : 0; n; n = n->parent) {
+        if (n->kind == kind) return n;
+    }
+    return 0;
+}
+
+cp_node *cp_toplevel(cp_node *n)
+{
+    while (n && n->parent) n = n->parent;
+    return n;
+}
+
+typedef struct cp_rwseg cp_rwseg;
+struct cp_rwseg {
+    cp_rwseg *next;
+    cp_str    lit;      // literal text, or else
+    i32       tb, te;   // source tokens
+    i32       file;
+    iz        beg, end; //   and their bytes
+    b32       src;
+    b32       toks;     // source tokens not in one stretch of a file
+                        //   (inside a macro): spelled as preprocessed
+};
+
+enum { CP_RW_AFTER, CP_RW_BEFORE, CP_RW_REPLACE };
+
+typedef struct cp_rwedit cp_rwedit;
+struct cp_rwedit {
+    cp_rwedit *next;
+    i32        kind;     // CP_RW_*
+    i32        tb, te;   // the anchor node's tokens
+    i32        file;
+    iz         pos;      // where it goes (insertions), or
+    iz         beg, end; //   the bytes it replaces
+    i32        seq;
+    b32        dead;     // replaced again later
+    b32        busy;     // its text is being emitted: refers to itself
+    cp_rwseg  *segs;
+};
+
+struct cp_rewriter {
+    cp_mem    *mem;
+    cp_unit   *u;
+    cp_node   *cur;      // the extension being translated
+    cp_rwedit *edits;
+    cp_rwedit *last;
+    i32        nedits;
+    i32        nuses;    // extensions translated so far, for $#
+    i32        num;      // $# for the current one
+    b32        later;    // some use waits for the next pass
+    i32        file;     // the file being translated
+    cp_ext   **used;     // extensions in order of first use, for finish
+    i32        nused, capused;
+    char      *infile;   // tokens in the file being translated, by index
+};
+
+// Skip whitespace, comments and backslash-newlines from i.
+static iz cp_rwskipspace(cp_str s, iz i)
+{
+    while (i < s.len) {
+        char c = s.data[i];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
+            i++;
+        } else if (c == '\\' && i+1 < s.len && (s.data[i+1] == '\n' || s.data[i+1] == '\r')) {
+            i += 2;
+        } else if (c == '/' && i+1 < s.len && s.data[i+1] == '*') {
+            for (i += 2; i+1 < s.len && !(s.data[i] == '*' && s.data[i+1] == '/'); i++) {}
+            i += 2;
+        } else if (c == '/' && i+1 < s.len && s.data[i+1] == '/') {
+            while (i < s.len && s.data[i] != '\n') i++;
+        } else {
+            break;
+        }
+    }
+    return i > s.len ? s.len : i;
+}
+
+// End of a macro invocation that starts at i: the name, and for a
+// function-like macro its balanced argument list.
+static iz cp_rwinvocationend(cp_str s, iz i, b32 function)
+{
+    while (i < s.len && cp_isident((u8)s.data[i])) i++;
+    if (!function) return i;
+    iz j = cp_rwskipspace(s, i);
+    if (j >= s.len || s.data[j] != '(') return i;
+    i32 depth = 0;
+    for (; j < s.len; j++) {
+        char c = s.data[j];
+        if (c == '"' || c == '\'') {
+            for (j++; j < s.len && s.data[j] != c; j++) {
+                if (s.data[j] == '\\') j++;
+            }
+        } else if (c == '/' && j+1 < s.len && (s.data[j+1] == '*' || s.data[j+1] == '/')) {
+            j = cp_rwskipspace(s, j) - 1;
+        } else if (c == '(') {
+            depth++;
+        } else if (c == ')' && --depth == 0) {
+            return j + 1;
+        }
+    }
+    return s.len;
+}
+
+// The file whose source holds p: a token's own file, unless #line renamed
+// it.
+static i32 cp_rwphys(cp_unit *u, i32 hint, char *p)
+{
+    for (i32 k = -2; k < u->nfiles; k++) {
+        i32 f = k == -2 ? hint : k == -1 ? 0 : k;
+        if (f < 0 || f >= u->nfiles) continue;
+        cp_str src = u->files[f].src;
+        if (src.len && p >= src.data && p <= src.data + src.len) return f;
+    }
+    return -1;
+}
+
+// Where tokens tb..te-1 lie in their file. A macro invocation counts as a
+// whole, so a range must start and end with whole invocations.
+static b32 cp_rwspan(cp_unit *u, i32 tb, i32 te, i32 *file, iz *beg, iz *end)
+{
+    if (tb < 0 || te > u->ntoks || te <= tb) return 0;
+    cp_token *b = &u->toks[tb];
+    cp_token *e = &u->toks[te-1];
+    if (e->kind == CP_EOF && te-1 > tb) e--;
+    i32 bf = 0, ef = 0;
+    iz bo = 0, eo = 0;
+    if (b->exp) {
+        cp_expansion *x = &u->expansions[b->exp-1];
+        if (x->tok != tb || !x->at) return 0;
+        bf = cp_rwphys(u, x->file, x->at);
+        if (bf < 0) return 0;
+        bo = x->at - u->files[bf].src.data;
+    } else {
+        bf = cp_rwphys(u, b->file, b->text.data);
+        if (bf < 0) return 0;
+        bo = b->text.data - u->files[bf].src.data;
+    }
+    if (e->exp) {
+        cp_expansion *x = &u->expansions[e->exp-1];
+        i32 last = (i32)(e - u->toks) + 1;
+        if (x->endtok != last || !x->at) return 0;
+        ef = cp_rwphys(u, x->file, x->at);
+        if (ef < 0) return 0;
+        cp_str src = u->files[ef].src;
+        b32 fn = x->macro && (x->macro->flags & CP_MF_FUNCTION);
+        eo = cp_rwinvocationend(src, x->at - src.data, fn);
+    } else {
+        ef = cp_rwphys(u, e->file, e->text.data);
+        if (ef < 0) return 0;
+        cp_str src = u->files[ef].src;
+        if (e->text.data + e->text.len > src.data + src.len) return 0;
+        eo = e->text.data + e->text.len - src.data;
+    }
+    if (bf != ef || eo < bo) return 0;
+    *file = bf;
+    *beg = bo;
+    *end = eo;
+    return 1;
+}
+
+static void cp_rwadddiag(cp_unit *u, cp_mem *m, i32 tok, cp_str msg, b32 warning)
+{
+    cp_error *e = cp_new(m, 1, cp_error);
+    e->tok = tok;
+    e->warning = warning;
+    if (tok >= 0 && tok < u->ntoks) {
+        cp_token *t = &u->toks[tok];
+        if (t->exp) {
+            cp_expansion *x = &u->expansions[t->exp-1];
+            e->line = x->line;
+            e->col = x->col;
+            if (x->file >= 0 && x->file < u->nfiles) e->file = u->files[x->file].path;
+        } else {
+            e->line = t->line;
+            e->col = t->col;
+            if (t->file >= 0 && t->file < u->nfiles) e->file = u->files[t->file].path;
+        }
+    }
+    e->msg = msg;
+    cp_error **p = &u->errors;
+    while (*p) p = &(*p)->next;
+    *p = e;
+    if (warning) u->nwarnings++; else u->nerrors++;
+}
+
+static void cp_rwadderror(cp_unit *u, cp_mem *m, i32 tok, cp_str msg)
+{
+    cp_rwadddiag(u, m, tok, msg, 0);
+}
+
+// --- formatting
+
+typedef struct {
+    cp_rewriter *rw;
+    cp_rwseg    *head;
+    cp_rwseg   **tail;
+    char        *buf;   // pending literal text
+    iz           len, cap;
+} cp_segs;
+
+static void cp_segc(cp_segs *s, char c)
+{
+    if (s->len == s->cap) {
+        iz cap = s->cap ? s->cap*2 : 64;
+        char *b = cp_new(s->rw->mem, cap, char);
+        if (s->len) cp_memcpy(b, s->buf, s->len);
+        s->buf = b;
+        s->cap = cap;
+    }
+    s->buf[s->len++] = c;
+}
+
+static void cp_segstr(cp_segs *s, cp_str t)
+{
+    for (iz i = 0; i < t.len; i++) cp_segc(s, t.data[i]);
+}
+
+static void cp_segflush(cp_segs *s)
+{
+    if (!s->len) return;
+    cp_rwseg *g = cp_new(s->rw->mem, 1, cp_rwseg);
+    g->lit = cp_span(s->buf, s->buf + s->len);
+    *s->tail = g;
+    s->tail = &g->next;
+    s->buf = 0;
+    s->len = s->cap = 0;
+}
+
+static void cp_segsrc(cp_segs *s, i32 tb, i32 te)
+{
+    cp_rewriter *rw = s->rw;
+    if (te <= tb) return;
+    cp_rwseg *g = cp_new(rw->mem, 1, cp_rwseg);
+    // code that came out of a macro is copied as the macro expanded it
+    g->toks = !cp_rwspan(rw->u, tb, te, &g->file, &g->beg, &g->end);
+    cp_segflush(s);
+    g->src = 1;
+    g->tb = tb;
+    g->te = te;
+    *s->tail = g;
+    s->tail = &g->next;
+}
+
+static void cp_segnum(cp_segs *s, i64 v)
+{
+    char tmp[24];
+    i32 n = 0;
+    u64 x = v < 0 ? -(u64)v : (u64)v;
+    do tmp[n++] = (char)('0' + x%10); while (x /= 10);
+    if (v < 0) cp_segc(s, '-');
+    while (n) cp_segc(s, tmp[--n]);
+}
+
+static cp_node *cp_rwcapture(cp_node *ext, i64 n)
+{
+    for (cp_node *a = ext ? ext->list : 0; a; a = a->next) {
+        if (a->kind == CP_X_ARG && a->ival == n) return a;
+    }
+    return 0;
+}
+
+// Can C name this type (no anonymous struct without a typedef in it)?
+static b32 cp_rwnameable(cp_unit *u, cp_type *t, i32 depth)
+{
+    if (!t || depth > 64) return 1;
+    switch (t->kind) {
+    case CP_T_STRUCT: case CP_T_UNION: case CP_T_ENUM:
+        if (t->name.len) return 1;
+        for (cp_sym *y = u->syms; y; y = y->next) {
+            if (y->kind == CP_SYM_TYPEDEF && y->depth == 0 && y->ty == t->unqual) return 1;
+        }
+        return 0;
+    case CP_T_FUNC:
+        for (i32 i = 0; i < t->nargs; i++) {
+            if (!cp_rwnameable(u, t->args[i], depth+1)) return 0;
+        }
+        return cp_rwnameable(u, t->base, depth+1);
+    case CP_T_BUILTIN:
+        return 1;
+    }
+    return cp_rwnameable(u, t->base, depth+1);
+}
+
+// A type as C, by typedef names for records where there are some, or a
+// declaration of name with that type. Null when C cannot name the type.
+static cp_str cp_rwdeclstr(cp_rewriter *rw, cp_type *t, cp_str name, b32 decl)
+{
+    if (t && !cp_rwnameable(rw->u, t, 0)) return (cp_str){0};
+    cp_out o = cp_outbegin(rw->mem->arena, rw->u);
+    o.typedefs = 1;
+    if (!decl) {
+        cp_ptypename(&o, t, 0);
+    } else if (t) {
+        cp_type *base = cp_innermost(t, 0);
+        cp_pbase(&o, base);
+        cp_pdeclarator(&o, t, base, name, name.len > 0);
+    }
+    if (o.len && o.buf[0] == ' ') {
+        for (iz i = 0; i+1 < o.len; i++) o.buf[i] = o.buf[i+1];
+        o.len--;
+    }
+    cp_str r = cp_outend(rw->mem->arena, &o);
+    if (!r.data) longjmp(*rw->mem->oom, 1);
+    return r;
+}
+
+static cp_str cp_rwtypename(cp_rewriter *rw, cp_type *t)
+{
+    return cp_rwdeclstr(rw, t, (cp_str){0}, 0);
+}
+
+// ap is null for a template, where % is an ordinary character.
+static cp_rwseg *cp_rwsegs(cp_rewriter *rw, char const *fmt, va_list *ap)
+{
+    cp_segs s = {0};
+    s.rw = rw;
+    s.tail = &s.head;
+    for (char const *f = fmt ? fmt : ""; *f; f++) {
+        if (*f == '%' && f[1] && ap) {
+            f++;
+            switch (*f) {
+            case 's': { char *a = va_arg(*ap, char *); if (a) cp_segstr(&s, cp_cstr(a)); } break;
+            case 'S': cp_segstr(&s, va_arg(*ap, cp_str)); break;
+            case 'd': cp_segnum(&s, va_arg(*ap, int)); break;
+            case 'N': { cp_node *n = va_arg(*ap, cp_node *); if (n) cp_segsrc(&s, n->tok, n->endtok); } break;
+            case 'T': {
+                cp_type *t = va_arg(*ap, cp_type *);
+                cp_str name = cp_rwtypename(rw, t);
+                if (!name.data) {
+                    cp_rwadderror(rw->u, rw->mem, rw->cur ? rw->cur->tok : -1,
+                                  S("this type has no name in C (an anonymous struct)"));
+                }
+                cp_segstr(&s, name);
+            } break;
+            case 'D': {
+                cp_type *t = va_arg(*ap, cp_type *);
+                cp_str name = va_arg(*ap, cp_str);
+                cp_str d = cp_rwdeclstr(rw, t, name, 1);
+                if (!d.data) {
+                    cp_rwadderror(rw->u, rw->mem, rw->cur ? rw->cur->tok : -1,
+                                  S("this type has no name in C (an anonymous struct)"));
+                }
+                cp_segstr(&s, d);
+            } break;
+            case 'L': {
+                cp_node *n = va_arg(*ap, cp_node *);
+                cp_unit *u = rw->u;
+                if (!n || n->tok < 0 || n->tok >= u->ntoks) break;
+                cp_token *t = &u->toks[n->tok];
+                i32 file = t->file, line = t->line;
+                if (t->exp) {
+                    file = u->expansions[t->exp-1].file;
+                    line = u->expansions[t->exp-1].line;
+                }
+                if (file < 0 || file >= u->nfiles) break;
+                if (s.len ? s.buf[s.len-1] != '\n' : 1) cp_segc(&s, '\n');
+                cp_segstr(&s, S("#line "));
+                cp_segnum(&s, line);
+                cp_segstr(&s, S(" \""));
+                cp_str path = u->files[file].path;
+                for (iz k = 0; k < path.len; k++) {
+                    if (path.data[k] == '"' || path.data[k] == '\\') cp_segc(&s, '\\');
+                    cp_segc(&s, path.data[k]);
+                }
+                cp_segstr(&s, S("\"\n"));
+            } break;
+            default: cp_segc(&s, *f);
+            }
+        } else if (*f == '$' && f[1]) {
+            char c = f[1];
+            if (c == '$') { cp_segc(&s, '$'); f++; continue; }
+            if (c == '#') {
+                cp_segnum(&s, rw->num);
+                f++;
+                continue;
+            }
+            b32 type = c == 't' && (cp_isdigit((u8)f[2]) || f[2] == '{');
+            char const *q = f + 1 + type;
+            i64 n = -1;
+            if (*q == '{') {
+                n = 0;
+                for (q++; cp_isdigit((u8)*q); q++) n = n*10 + (*q - '0');
+                if (*q != '}') n = -1;
+            } else if (cp_isdigit((u8)*q)) {
+                n = *q - '0';
+            }
+            if (n < 0) { cp_segc(&s, '$'); continue; }
+            f = q;
+            cp_node *a = cp_rwcapture(rw->cur, n);
+            if (!a) {
+                cp_rwadderror(rw->u, rw->mem, rw->cur ? rw->cur->tok : -1,
+                              S("template refers to a capture the extension does not have"));
+            } else if (type) {
+                cp_type *t = a->ty ? a->ty : a->list ? a->list->ty : 0;
+                cp_str name = cp_rwtypename(rw, t);
+                if (name.data) {
+                    cp_segstr(&s, name);
+                } else {
+                    // no name in C: the type of the capture itself
+                    cp_segstr(&s, S("__typeof__("));
+                    cp_segsrc(&s, a->tok, a->endtok);
+                    cp_segc(&s, ')');
+                }
+            } else {
+                cp_segsrc(&s, a->tok, a->endtok);
+            }
+        } else {
+            cp_segc(&s, *f);
+        }
+    }
+    cp_segflush(&s);
+    return s.head;
+}
+
+static void cp_rwedit2(cp_rewriter *rw, i32 kind, i32 tb, i32 te, cp_rwseg *segs)
+{
+    cp_rwedit *e = cp_new(rw->mem, 1, cp_rwedit);
+    if (!cp_rwspan(rw->u, tb, te, &e->file, &e->beg, &e->end)) {
+        cp_rwadderror(rw->u, rw->mem, tb, S("cannot rewrite code that starts or ends inside a macro"));
+        return;
+    }
+    e->kind = kind;
+    e->tb = tb;
+    e->te = te;
+    e->pos = kind == CP_RW_AFTER ? e->end : e->beg;
+    e->segs = segs;
+    e->seq = rw->nedits++;
+    if (kind == CP_RW_REPLACE) {
+        for (cp_rwedit *o = rw->edits; o; o = o->next) {
+            if (o->kind == CP_RW_REPLACE && o->tb == e->tb && o->te == e->te) o->dead = 1;
+        }
+    }
+    if (rw->last) rw->last->next = e; else rw->edits = e;
+    rw->last = e;
+}
+
+static void cp_rwedit1(cp_rewriter *rw, i32 kind, cp_node *n, cp_rwseg *segs)
+{
+    if (n) cp_rwedit2(rw, kind, n->tok, n->endtok, segs);
+}
+
+void cp_replacerange(cp_rewriter *rw, int32_t tok, int32_t endtok, char const *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    cp_rwseg *s = cp_rwsegs(rw, fmt, &ap);
+    va_end(ap);
+    cp_rwedit2(rw, CP_RW_REPLACE, tok, endtok, s);
+}
+
+void cp_replace(cp_rewriter *rw, cp_node *n, char const *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    cp_rwseg *s = cp_rwsegs(rw, fmt, &ap);
+    va_end(ap);
+    cp_rwedit1(rw, CP_RW_REPLACE, n, s);
+}
+
+void cp_insertbefore(cp_rewriter *rw, cp_node *n, char const *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    cp_rwseg *s = cp_rwsegs(rw, fmt, &ap);
+    va_end(ap);
+    cp_rwedit1(rw, CP_RW_BEFORE, n, s);
+}
+
+void cp_insertafter(cp_rewriter *rw, cp_node *n, char const *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    cp_rwseg *s = cp_rwsegs(rw, fmt, &ap);
+    va_end(ap);
+    cp_rwedit1(rw, CP_RW_AFTER, n, s);
+}
+
+// Insert just inside a node: after its first token, or before its last
+// (inside a block's braces).
+static void cp_rwinside(cp_rewriter *rw, cp_node *n, cp_rwseg *segs, b32 atend)
+{
+    if (!n || n->endtok <= n->tok) return;
+    i32 f = 0;
+    iz b = 0, e = 0;
+    i32 t = atend ? n->endtok - 1 : n->tok;
+    if (!cp_rwspan(rw->u, t, t+1, &f, &b, &e)) {
+        cp_rwadderror(rw->u, rw->mem, t, S("cannot rewrite code that starts or ends inside a macro"));
+        return;
+    }
+    cp_rwedit1(rw, CP_RW_BEFORE, n, segs);
+    if (rw->last && rw->last->tb == n->tok && rw->last->segs == segs) rw->last->pos = atend ? b : e;
+}
+
+void cp_insertstart(cp_rewriter *rw, cp_node *n, char const *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    cp_rwseg *s = cp_rwsegs(rw, fmt, &ap);
+    va_end(ap);
+    cp_rwinside(rw, n, s, 0);
+}
+
+void cp_insertend(cp_rewriter *rw, cp_node *n, char const *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    cp_rwseg *s = cp_rwsegs(rw, fmt, &ap);
+    va_end(ap);
+    cp_rwinside(rw, n, s, 1);
+}
+
+// Text at the start or end of the file being translated.
+static void cp_rwfileedit(cp_rewriter *rw, cp_rwseg *segs, b32 atend)
+{
+    cp_rwedit *e = cp_new(rw->mem, 1, cp_rwedit);
+    e->kind = atend ? CP_RW_AFTER : CP_RW_BEFORE;
+    e->tb = 0;
+    e->te = (i32)rw->u->ntoks;
+    e->file = rw->file;
+    e->beg = 0;
+    e->end = rw->u->files[rw->file].src.len;
+    e->pos = atend ? e->end : 0;
+    e->segs = segs;
+    e->seq = rw->nedits++;
+    if (rw->last) rw->last->next = e; else rw->edits = e;
+    rw->last = e;
+}
+
+void cp_rwprepend(cp_rewriter *rw, char const *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    cp_rwseg *s = cp_rwsegs(rw, fmt, &ap);
+    va_end(ap);
+    cp_rwfileedit(rw, s, 0);
+}
+
+void cp_rwappend(cp_rewriter *rw, char const *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    cp_rwseg *s = cp_rwsegs(rw, fmt, &ap);
+    va_end(ap);
+    cp_rwfileedit(rw, s, 1);
+}
+
+void cp_remove(cp_rewriter *rw, cp_node *n)
+{
+    cp_rwedit1(rw, CP_RW_REPLACE, n, 0);
+}
+
+cp_unit *cp_rwunit(cp_rewriter *rw)
+{
+    return rw->u;
+}
+
+cp_arena *cp_rwarena(cp_rewriter *rw)
+{
+    return rw->mem->arena;
+}
+
+void *cp_rwalloc(cp_rewriter *rw, ptrdiff_t size)
+{
+    return cp_alloc(rw->mem, size > 0 ? size : 1, 1, 16);
+}
+
+// --- output
+
+typedef struct {
+    cp_rwedit **v;
+    i32         n;
+} cp_rwlist;
+
+static b32 cp_rwless(cp_rwedit *a, cp_rwedit *b)
+{
+    if (a->pos != b->pos) return a->pos < b->pos;
+    if (a->kind != b->kind) return a->kind < b->kind;
+    if (a->kind == CP_RW_REPLACE && a->end != b->end) return a->end > b->end;
+    return a->seq < b->seq;
+}
+
+// The live edits of a file, sorted by position (merge sort).
+static cp_rwlist cp_rwsorted(cp_rewriter *rw, i32 file)
+{
+    cp_rwlist r = {0};
+    for (cp_rwedit *e = rw->edits; e; e = e->next) r.n += e->file == file && !e->dead;
+    r.v = cp_new(rw->mem, r.n, cp_rwedit *);
+    cp_rwedit **tmp = cp_new(rw->mem, r.n, cp_rwedit *);
+    i32 i = 0;
+    for (cp_rwedit *e = rw->edits; e; e = e->next) {
+        if (e->file == file && !e->dead) r.v[i++] = e;
+    }
+    for (i32 w = 1; w < r.n; w *= 2) {
+        for (i32 lo = 0; lo < r.n; lo += 2*w) {
+            i32 mid = lo + w < r.n ? lo + w : r.n;
+            i32 hi = lo + 2*w < r.n ? lo + 2*w : r.n;
+            i32 a = lo, b = mid, k = lo;
+            while (a < mid && b < hi) tmp[k++] = cp_rwless(r.v[b], r.v[a]) ? r.v[b++] : r.v[a++];
+            while (a < mid) tmp[k++] = r.v[a++];
+            while (b < hi) tmp[k++] = r.v[b++];
+        }
+        cp_rwedit **t = r.v; r.v = tmp; tmp = t;
+    }
+    return r;
+}
+
+typedef struct {
+    cp_out    *o;
+    cp_rwlist  edits;
+    cp_unit   *u;
+    i32        file;
+    b32        lines;
+    i32        ltok;      // where to look on for the token after a #line
+} cp_rwout;
+
+static void cp_rwemit(cp_rwout *w, i32 tb, i32 te, iz beg, iz end, i32 depth);
+
+static iz cp_rwnewlines(cp_str s)
+{
+    iz n = 0;
+    for (iz i = 0; i < s.len; i++) n += s.data[i] == '\n';
+    return n;
+}
+
+static void cp_rwspell(cp_out *o, cp_unit *u, i32 tb, i32 te)
+{
+    for (i32 i = tb; i < te && i < u->ntoks; i++) {
+        cp_token *t = &u->toks[i];
+        if (t->kind == CP_EOF) break;
+        if (i > tb && (t->flags & (CP_TF_SPACE|CP_TF_BOL))) cp_putc(o, ' ');
+        cp_puts(o, t->text);
+    }
+}
+
+static void cp_rwsegsout(cp_rwout *w, cp_rwseg *g, i32 depth)
+{
+    for (; g && !w->o->err; g = g->next) {
+        if (!g->src) cp_puts(w->o, g->lit);
+        else if (g->toks) cp_rwspell(w->o, w->u, g->tb, g->te);
+        else if (g->file == w->file) cp_rwemit(w, g->tb, g->te, g->beg, g->end, depth+1);
+    }
+}
+
+// A #line naming the line that the source at byte `at` is on, as the
+// tokens report it (so an earlier #line in the source carries over).
+static void cp_rwlinemark(cp_rwout *w, iz at)
+{
+    cp_unit *u = w->u;
+    cp_str src = u->files[w->file].src;
+    char *p = src.data + at;
+    i32 file = w->file;
+    iz line = 1;
+    cp_token *t = 0;
+    for (; w->ltok < u->ntoks-1; w->ltok++) {
+        cp_token *k = &u->toks[w->ltok];
+        if (!k->exp && k->text.data >= p && k->text.data <= src.data + src.len) {
+            t = k;
+            break;
+        }
+    }
+    if (t) {
+        line = t->line;
+        file = t->file >= 0 && t->file < u->nfiles ? t->file : w->file;
+        for (char *c = p; c < t->text.data; c++) line -= *c == '\n';
+    } else {
+        for (iz i = 0; i < at && i < src.len; i++) line += src.data[i] == '\n';
+    }
+    cp_puts(w->o, S("\n#line "));
+    w->o->lastnum = 0;
+    cp_num(w->o, line);
+    cp_puts(w->o, S(" \""));
+    cp_str path = u->files[file].path;
+    for (iz i = 0; i < path.len; i++) {
+        if (path.data[i] == '"' || path.data[i] == '\\') cp_putc(w->o, '\\');
+        cp_putc(w->o, path.data[i]);
+    }
+    cp_puts(w->o, S("\"\n"));
+}
+
+// Emit bytes beg..end of the file, which tokens tb..te-1 span, applying
+// the edits anchored inside them.
+static void cp_rwemit(cp_rwout *w, i32 tb, i32 te, iz beg, iz end, i32 depth)
+{
+    if (depth > CPARSE_MAXDEPTH || w->o->err) return;  // full: stop working
+    cp_str src = w->u->files[w->file].src;
+    b32 top = depth == 0 && w->lines;
+    iz cursor = beg;
+    i32 rtb = -1, rte = -1;  // the last replacement emitted
+    iz gout = -1, gsrc = 0;  // output and source where edits began
+    for (i32 i = 0; i <= w->edits.n; i++) {
+        cp_rwedit *e = i < w->edits.n ? w->edits.v[i] : 0;
+        if (e && (e->tb < tb || e->te > te || e->busy)) continue;
+        if (e && e->tb >= rtb && e->te <= rte &&
+            !(e->kind != CP_RW_REPLACE && e->tb == rtb && e->te == rte)) {
+            continue;  // inside a replaced node: its captures emit it
+        }
+        if (e && (e->pos < cursor || e->pos > end)) continue;
+        if (top && gout >= 0 && (!e || e->pos > cursor)) {
+            // after a run of edits, keep the following lines numbered:
+            // pad out lines that went away, or mark the line
+            iz made = cp_rwnewlines(cp_span(w->o->buf + gout, w->o->buf + w->o->len));
+            iz was = cp_rwnewlines(cp_span(src.data + gsrc, src.data + cursor));
+            if (made < was) {
+                for (iz k = made; k < was; k++) cp_putc(w->o, '\n');
+            } else if (made > was) {
+                cp_rwlinemark(w, cursor);
+            }
+            gout = -1;
+        }
+        if (!e) break;
+        cp_puts(w->o, cp_span(src.data + cursor, src.data + e->pos));
+        cursor = e->pos;
+        if (gout < 0) {
+            gout = w->o->len;
+            gsrc = cursor;
+        }
+        e->busy = 1;
+        cp_rwsegsout(w, e->segs, depth);
+        e->busy = 0;
+        if (e->kind == CP_RW_REPLACE) {
+            cursor = e->end;
+            rtb = e->tb;
+            rte = e->te;
+        }
+    }
+    if (cursor < end) cp_puts(w->o, cp_span(src.data + cursor, src.data + end));
+}
+
+static cp_str cp_rwrender(cp_rewriter *rw, i32 file, i32 tb, i32 te, iz beg, iz end, b32 lines)
+{
+    cp_rwout w = {0};
+    w.edits = cp_rwsorted(rw, file);
+    w.u = rw->u;
+    w.file = file;
+    w.lines = lines;
+    cp_out o = cp_outbegin(rw->mem->arena, rw->u);
+    w.o = &o;
+    cp_rwemit(&w, tb, te, beg, end, 0);
+    cp_str r = cp_outend(rw->mem->arena, &o);
+    if (!r.data) longjmp(*rw->mem->oom, 1);
+    return r;
+}
+
+cp_str cp_rwtext(cp_rewriter *rw, cp_node *n)
+{
+    i32 file = 0;
+    iz beg = 0, end = 0;
+    if (!n) return (cp_str){0};
+    if (!cp_rwspan(rw->u, n->tok, n->endtok, &file, &beg, &end)) {
+        cp_out o = cp_outbegin(rw->mem->arena, rw->u);
+        cp_rwspell(&o, rw->u, n->tok, n->endtok);
+        cp_str r = cp_outend(rw->mem->arena, &o);
+        if (!r.data) longjmp(*rw->mem->oom, 1);
+        return r;
+    }
+    return cp_rwrender(rw, file, n->tok, n->endtok, beg, end, 0);
+}
+
+// Flatten segments to text now.
+static cp_str cp_rwflatten(cp_rewriter *rw, cp_rwseg *g)
+{
+    cp_str r = {0};
+    for (; g; g = g->next) {
+        cp_str t = g->lit;
+        if (g->toks) {
+            cp_out o = cp_outbegin(rw->mem->arena, rw->u);
+            cp_rwspell(&o, rw->u, g->tb, g->te);
+            t = cp_outend(rw->mem->arena, &o);
+            if (!t.data) longjmp(*rw->mem->oom, 1);
+        } else if (g->src) {
+            t = cp_rwrender(rw, g->file, g->tb, g->te, g->beg, g->end, 0);
+        }
+        r = cp_concat(rw->mem, r, t);
+    }
+    return cp_concat(rw->mem, r, S("\0"));
+}
+
+cp_str cp_rwfmt(cp_rewriter *rw, char const *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    cp_rwseg *s = cp_rwsegs(rw, fmt, &ap);
+    va_end(ap);
+    cp_str r = cp_rwflatten(rw, s);
+    r.len--;  // the terminator stays, uncounted
+    return r;
+}
+
+void cp_rwerror(cp_rewriter *rw, cp_node *n, char const *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    cp_rwseg *s = cp_rwsegs(rw, fmt, &ap);
+    va_end(ap);
+    cp_str m = cp_rwflatten(rw, s);
+    m.len--;
+    cp_rwadddiag(rw->u, rw->mem, n ? n->tok : rw->cur ? rw->cur->tok : -1, m, 0);
+}
+
+void cp_rwwarn(cp_rewriter *rw, cp_node *n, char const *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    cp_rwseg *s = cp_rwsegs(rw, fmt, &ap);
+    va_end(ap);
+    cp_str m = cp_rwflatten(rw, s);
+    m.len--;
+    cp_rwadddiag(rw->u, rw->mem, n ? n->tok : rw->cur ? rw->cur->tok : -1, m, 1);
+}
+
+void cp_later(cp_rewriter *rw)
+{
+    rw->later = 1;
+}
+
+cp_str cp_rwsubst(cp_rewriter *rw, cp_str text, cp_str f, cp_str t)
+{
+    cp_segs s = {0};
+    s.rw = rw;
+    s.tail = &s.head;
+    iz i = 0;
+    while (i < text.len) {
+        char c = text.data[i];
+        if (c == '"' || c == '\'') {
+            iz j = i + 1;
+            for (; j < text.len && text.data[j] != c && text.data[j] != '\n'; j++) {
+                if (text.data[j] == '\\') j++;
+            }
+            if (j < text.len) j++;
+            cp_segstr(&s, cp_span(text.data + i, text.data + (j < text.len ? j : text.len)));
+            i = j;
+        } else if (c == '/' && i+1 < text.len && (text.data[i+1] == '*' || text.data[i+1] == '/')) {
+            iz j = cp_rwskipspace(text, i);
+            cp_segstr(&s, cp_span(text.data + i, text.data + j));
+            i = j;
+        } else if (cp_isident((u8)c) && !cp_isdigit((u8)c)) {
+            iz j = i;
+            while (j < text.len && cp_isident((u8)text.data[j])) j++;
+            cp_str w = cp_span(text.data + i, text.data + j);
+            cp_segstr(&s, f.len && cp_equals(w, f) ? t : w);
+            i = j;
+        } else if (cp_isdigit((u8)c)) {
+            iz j = i;  // a number, with its suffix: 1e10, 0x1fULL
+            while (j < text.len && (cp_isident((u8)text.data[j]) || text.data[j] == '.')) j++;
+            cp_segstr(&s, cp_span(text.data + i, text.data + j));
+            i = j;
+        } else {
+            cp_segc(&s, c);
+            i++;
+        }
+    }
+    cp_segc(&s, 0);
+    return cp_span(s.buf, s.buf + s.len - 1);
+}
+
+static void cp_rwused(cp_rewriter *rw, cp_ext *x)
+{
+    if (!x->finish) return;
+    for (i32 i = 0; i < rw->nused; i++) {
+        if (rw->used[i] == x) return;
+    }
+    if (rw->nused == rw->capused) {
+        i32 cap = rw->capused ? rw->capused*2 : 16;
+        cp_ext **v = cp_new(rw->mem, cap, cp_ext *);
+        for (i32 i = 0; i < rw->nused; i++) v[i] = rw->used[i];
+        rw->used = v;
+        rw->capused = cap;
+    }
+    rw->used[rw->nused++] = x;
+}
+
+// Translate an extension node, and give every node to the node passes.
+static void cp_rwcollect(void *ctx, cp_node *n, cp_node *parent)
+{
+    (void)parent;
+    cp_rewriter *rw = ctx;
+    cp_node *save = rw->cur;
+    i32 savenum = rw->num;
+    if (n->ext && (n->kind == CP_E_EXT || n->kind == CP_S_EXT || n->kind == CP_D_EXT)) {
+        cp_ext *x = n->ext;
+        rw->cur = n;
+        n->ival = rw->num = ++rw->nuses;
+        cp_rwused(rw, x);
+        if (x->rewrite) {
+            x->rewrite(rw, n, x->ctx);
+        } else if (x->output) {
+            cp_rwedit1(rw, CP_RW_REPLACE, n, cp_rwsegs(rw, x->output, 0));
+        } else {
+            cp_remove(rw, n);
+        }
+    }
+    b32 here = n->tok >= 0 && n->tok < rw->u->ntoks && rw->infile && rw->infile[n->tok];
+    for (i32 i = 0; here && i < rw->u->nxnodes_; i++) {
+        cp_ext *x = rw->u->xnodes_[i];
+        if (!x->rewrite) continue;
+        rw->cur = n;
+        rw->num = ++rw->nuses;
+        cp_rwused(rw, x);
+        x->rewrite(rw, n, x->ctx);
+    }
+    rw->cur = save;
+    rw->num = savenum;
+}
+
+// Does text an edit inserts use an extension (so another pass is due)?
+static b32 cp_rwmentions(cp_rewriter *rw, cp_str text)
+{
+    cp_unit *u = rw->u;
+    if (!u->xkeys_ && !u->xops_) return 0;
+    cp_lexstate ls = {0};
+    ls.mem = rw->mem;
+    for (cp_pptok *t = cp_lexfile(&ls, text, 0); t; t = t->next) {
+        cp_map *k = u->xkeys_, *o = u->xops_;
+        if ((k && cp_upsert(&k, t->text, 0)) || (o && cp_upsert(&o, t->text, 0))) return 1;
+    }
+    return 0;
+}
+
+static cp_str cp_transpile1(cp_mem *mem, cp_unit *u, i32 file, b32 *again)
+{
+    cp_rewriter *rw = cp_new(mem, 1, cp_rewriter);
+    rw->mem = mem;
+    rw->u = u;
+    rw->file = file;
+    if (u->nxnodes_) {
+        // node passes see the nodes of the file being translated
+        rw->infile = cp_new(mem, u->ntoks, char);
+        for (i32 i = 0; i < u->ntoks; i++) {
+            cp_token *t = &u->toks[i];
+            char *at = t->exp ? u->expansions[t->exp-1].at : t->text.data;
+            i32 hint = t->exp ? u->expansions[t->exp-1].file : t->file;
+            rw->infile[i] = at && cp_rwphys(u, hint, at) == file;
+        }
+    }
+    for (cp_node *d = u->decls; d; d = d->next) cp_fullwalk(d, 0, cp_rwcollect, rw, 0);
+    for (i32 i = 0; i < rw->nused; i++) {
+        rw->num = ++rw->nuses;
+        rw->used[i]->finish(rw, rw->used[i]->ctx);
+    }
+    *again = rw->later;
+    for (cp_rwedit *e = rw->edits; e && !*again; e = e->next) {
+        for (cp_rwseg *g = e->dead ? 0 : e->segs; g && !*again; g = g->next) {
+            *again = !g->src && cp_rwmentions(rw, g->lit);
+        }
+    }
+    if (file == 0) {
+        for (cp_rwedit *e = rw->edits; e; e = e->next) {
+            if (e->file != 0 && !e->dead && !u->files[e->file].system) {
+                cp_str m = cp_concat(mem, S("extension used in "), u->files[e->file].path);
+                cp_rwadderror(u, mem, e->tb, cp_concat(mem, m, S(", which is not translated")));
+                e->dead = 1;
+            }
+        }
+    }
+    cp_str src = u->files[file].src;
+    return cp_rwrender(rw, file, 0, (i32)u->ntoks, 0, src.len, 1);
+}
+
+// Copy diagnostics of a later pass's unit to the original one: errors,
+// and with warnings also warnings.
+static void cp_rwmoveerrors(cp_mem *mem, cp_unit *u, cp_error *e, b32 warnings)
+{
+    cp_error **t = &u->errors;
+    while (*t) t = &(*t)->next;
+    for (; e; e = e->next) {
+        if (e->warning && !warnings) continue;
+        cp_error *c = cp_new(mem, 1, cp_error);
+        *c = *e;
+        c->next = 0;
+        *t = c;
+        t = &c->next;
+        if (c->warning) u->nwarnings++; else u->nerrors++;
+    }
+}
+
+cp_str cp_transpilefile(cp_arena *a, cp_unit *u, int32_t file)
+{
+    cp_str r = {0};
+    if (!a || !u || file < 0 || file >= u->nfiles) return r;
+    jmp_buf jb;
+    cp_mem mem = {a, &jb};
+    cp_arena save = *a;
+    cp_error *last = u->errors;
+    while (last && last->next) last = last->next;
+    i32 nerrors = u->nerrors;
+    if (setjmp(jb)) {
+        // drop the errors that lived in the memory given back
+        *a = save;
+        if (last) last->next = 0; else u->errors = 0;
+        u->nerrors = nerrors;
+        return r;
+    }
+    b32 again = 0;
+    r = cp_transpile1(&mem, u, file, &again);
+    // Another pass while a use waits for one, or the translation wrote
+    // extensions: parse the result again, as the original was parsed.
+    for (i32 pass = 1; again && file == 0 && u->cfg_ && pass < CPARSE_MAXPASSES; pass++) {
+        cp_unit *v = cp_parse(a, r, u->files[0].path, u->cfg_);
+        if (!v || v->oom) longjmp(jb, 1);
+        cp_rwmoveerrors(&mem, u, v->errors, 0);  // parse errors of the result
+        if (v->nerrors) return r;
+        cp_error *before = v->errors;
+        while (before && before->next) before = before->next;
+        r = cp_transpile1(&mem, v, 0, &again);
+        cp_rwmoveerrors(&mem, u, before ? before->next : v->errors, 1);
+    }
+    if (again) {
+        cp_rwadderror(u, &mem, -1, file || !u->cfg_ ?
+                      S("an extension asked for another pass, which needs the main file and a configuration") :
+                      S("extensions were still being translated after the last pass"));
+    }
+    return r;
+}
+
+cp_str cp_transpile(cp_arena *a, cp_unit *u)
+{
+    return cp_transpilefile(a, u, 0);
+}
+
+// ---- Control flow graphs and dataflow
+
+typedef struct cp_frame cp_frame;
+struct cp_frame {               // a block's automatic variables
+    cp_frame *parent;
+    cp_node **vars;
+    i32       nvars, cap;
+};
+
+typedef struct cp_cfgjump cp_cfgjump;
+struct cp_cfgjump {             // a goto, or a label it may reach
+    cp_cfgjump *next;
+    cp_node    *node;
+    cp_block   *block;
+    cp_frame   *scope;
+};
+
+typedef struct {
+    cp_mem     *mem;
+    cp_cfg     *g;
+    i32         cap;
+    cp_block   *cur;            // null after a jump: what follows is unreachable
+    cp_frame   *scope;
+    cp_block   *brk, *cont;
+    cp_frame   *brkscope, *contscope;
+    cp_block   *sw;             // the switch whose cases are being read
+    b32         hasdefault;
+    cp_cfgjump *labels, *gotos;
+    i32         depth;
+} cp_cfgb;
+
+static cp_block *cp_cfgnew(cp_cfgb *b)
+{
+    cp_cfg *g = b->g;
+    if (g->nblocks == b->cap) {
+        i32 cap = b->cap ? b->cap*2 : 16;
+        cp_block **v = cp_new(b->mem, cap, cp_block *);
+        for (i32 i = 0; i < g->nblocks; i++) v[i] = g->blocks[i];
+        g->blocks = v;
+        b->cap = cap;
+    }
+    cp_block *k = cp_new(b->mem, 1, cp_block);
+    k->id = g->nblocks;
+    g->blocks[g->nblocks++] = k;
+    return k;
+}
+
+static void cp_cfgpush(cp_cfgb *b, cp_block ***v, i32 *n, cp_block *x)
+{
+    // grow by powers of two: a count that is one is about to double
+    if (!(*n & (*n - 1))) {
+        cp_block **w = cp_new(b->mem, *n ? *n*2 : 1, cp_block *);
+        for (i32 i = 0; i < *n; i++) w[i] = (*v)[i];
+        *v = w;
+    }
+    (*v)[(*n)++] = x;
+}
+
+static void cp_cfgedge(cp_cfgb *b, cp_block *from, cp_block *to)
+{
+    if (!from || !to) return;
+    cp_cfgpush(b, &from->succ, &from->nsucc, to);
+    cp_cfgpush(b, &to->pred, &to->npred, from);
+}
+
+static void cp_cfgstep(cp_cfgb *b, i32 kind, cp_node *node, cp_node *at)
+{
+    if (!b->cur) b->cur = cp_cfgnew(b);  // unreachable code: a block without predecessors
+    cp_block *k = b->cur;
+    if (!(k->nsteps & (k->nsteps - 1))) {
+        cp_step *v = cp_new(b->mem, k->nsteps ? k->nsteps*2 : 1, cp_step);
+        for (i32 i = 0; i < k->nsteps; i++) v[i] = k->steps[i];
+        k->steps = v;
+    }
+    cp_step *s = &k->steps[k->nsteps++];
+    s->kind = kind;
+    s->node = node;
+    s->at = at;
+}
+
+// Start a new block that the current one falls into.
+static cp_block *cp_cfgnext(cp_cfgb *b)
+{
+    cp_block *k = cp_cfgnew(b);
+    cp_cfgedge(b, b->cur, k);
+    b->cur = k;
+    return k;
+}
+
+static void cp_cfgpushframe(cp_cfgb *b)
+{
+    cp_frame *f = cp_new(b->mem, 1, cp_frame);
+    f->parent = b->scope;
+    b->scope = f;
+}
+
+static void cp_cfgvar(cp_cfgb *b, cp_node *d)
+{
+    cp_frame *f = b->scope;
+    if (f->nvars == f->cap) {
+        i32 cap = f->cap ? f->cap*2 : 8;
+        cp_node **v = cp_new(b->mem, cap, cp_node *);
+        for (i32 i = 0; i < f->nvars; i++) v[i] = f->vars[i];
+        f->vars = v;
+        f->cap = cap;
+    }
+    f->vars[f->nvars++] = d;
+}
+
+// The variables that die on leaving every frame from the current one up
+// to (not including) to, innermost and last declared first.
+static void cp_cfgkill(cp_cfgb *b, cp_frame *from, cp_frame *to, cp_node *at)
+{
+    for (cp_frame *f = from; f && f != to; f = f->parent) {
+        for (i32 i = f->nvars - 1; i >= 0; i--) cp_cfgstep(b, CP_STEP_KILL, f->vars[i], at);
+    }
+}
+
+static void cp_cfgdecl(cp_cfgb *b, cp_node *decl)
+{
+    if (decl->flags & (CP_SC_TYPEDEF|CP_SC_EXTERN)) return;
+    for (cp_node *d = decl->list; d; d = d->next) {
+        if (d->kind != CP_D_DECLARATOR || (d->ty && d->ty->kind == CP_T_FUNC)) continue;
+        cp_cfgstep(b, CP_STEP_DECL, d, decl);
+        if (!(decl->flags & (CP_SC_STATIC|CP_SC_THREAD_LOCAL))) cp_cfgvar(b, d);
+    }
+}
+
+static void cp_cfgstmt(cp_cfgb *b, cp_node *n)
+{
+    if (!n || b->depth > CPARSE_MAXDEPTH) return;
+    b->depth++;
+    switch (n->kind) {
+    case CP_S_COMPOUND:
+        cp_cfgpushframe(b);
+        for (cp_node *s = n->list; s; s = s->next) cp_cfgstmt(b, s);
+        if (b->cur) cp_cfgkill(b, b->scope, b->scope->parent, n);
+        b->scope = b->scope->parent;
+        break;
+    case CP_D_DECL:
+        cp_cfgdecl(b, n);
+        break;
+    case CP_S_EXPR:
+        if (n->a) cp_cfgstep(b, CP_STEP_EVAL, n->a, n);
+        break;
+    case CP_S_IF: {
+        cp_cfgstep(b, CP_STEP_EVAL, n->a, n);
+        cp_block *test = b->cur, *join = cp_cfgnew(b);
+        test->cond = n->a;
+        cp_block *then = cp_cfgnew(b);
+        cp_cfgedge(b, test, then);
+        cp_block *other = n->c ? cp_cfgnew(b) : join;
+        cp_cfgedge(b, test, other);
+        b->cur = then;
+        cp_cfgstmt(b, n->b);
+        cp_cfgedge(b, b->cur, join);
+        if (n->c) {
+            b->cur = other;
+            cp_cfgstmt(b, n->c);
+            cp_cfgedge(b, b->cur, join);
+        }
+        b->cur = join;
+    } break;
+    case CP_S_WHILE: case CP_S_DO: case CP_S_FOR: {
+        cp_block *savebrk = b->brk, *savecont = b->cont;
+        cp_frame *savebs = b->brkscope, *savecs = b->contscope;
+        if (n->kind == CP_S_FOR) {
+            cp_cfgpushframe(b);  // the scope of a declaration in the for
+            if (n->d && n->d->kind == CP_D_DECL) cp_cfgdecl(b, n->d);
+            else if (n->d && n->d->a) cp_cfgstep(b, CP_STEP_EVAL, n->d->a, n);
+        }
+        cp_block *exit = cp_cfgnew(b);
+        cp_block *head = 0, *body = 0, *cont = 0;
+        if (n->kind == CP_S_DO) {
+            body = cp_cfgnext(b);
+            head = cont = cp_cfgnew(b);
+        } else {
+            head = cp_cfgnext(b);
+            if (n->a) {
+                cp_cfgstep(b, CP_STEP_EVAL, n->a, n);
+                head->cond = n->a;
+            }
+            body = cp_cfgnew(b);
+            cp_cfgedge(b, head, body);
+            if (n->a) cp_cfgedge(b, head, exit);
+            cont = n->kind == CP_S_FOR ? cp_cfgnew(b) : head;
+        }
+        b->brk = exit;
+        b->cont = cont;
+        b->brkscope = b->contscope = b->scope;
+        b->cur = body;
+        cp_cfgstmt(b, n->b);
+        cp_cfgedge(b, b->cur, cont);
+        if (n->kind == CP_S_DO) {
+            b->cur = head;
+            cp_cfgstep(b, CP_STEP_EVAL, n->a, n);
+            head->cond = n->a;
+            cp_cfgedge(b, head, body);
+            cp_cfgedge(b, head, exit);
+        } else if (n->kind == CP_S_FOR) {
+            b->cur = cont;
+            if (n->c) cp_cfgstep(b, CP_STEP_EVAL, n->c, n);
+            cp_cfgedge(b, b->cur, head);
+        }
+        b->brk = savebrk;
+        b->cont = savecont;
+        b->brkscope = savebs;
+        b->contscope = savecs;
+        b->cur = exit;
+        if (n->kind == CP_S_FOR) {
+            cp_cfgkill(b, b->scope, b->scope->parent, n);
+            b->scope = b->scope->parent;
+        }
+    } break;
+    case CP_S_SWITCH: {
+        cp_cfgstep(b, CP_STEP_EVAL, n->a, n);
+        cp_block *sw = b->cur, *exit = cp_cfgnew(b);
+        sw->cond = n->a;
+        cp_block *savesw = b->sw, *savebrk = b->brk;
+        cp_frame *savebs = b->brkscope;
+        b32 savedefault = b->hasdefault;
+        b->sw = sw;
+        b->brk = exit;
+        b->brkscope = b->scope;
+        b->hasdefault = 0;
+        b->cur = 0;
+        cp_cfgstmt(b, n->b);
+        cp_cfgedge(b, b->cur, exit);
+        if (!b->hasdefault) cp_cfgedge(b, sw, exit);
+        b->sw = savesw;
+        b->brk = savebrk;
+        b->brkscope = savebs;
+        b->hasdefault = savedefault;
+        b->cur = exit;
+    } break;
+    case CP_S_CASE: case CP_S_DEFAULT:
+        cp_cfgnext(b);
+        cp_cfgedge(b, b->sw, b->cur);
+        if (n->kind == CP_S_DEFAULT) b->hasdefault = 1;
+        cp_cfgstmt(b, n->c);
+        break;
+    case CP_S_LABEL: {
+        cp_cfgnext(b);
+        cp_cfgjump *l = cp_new(b->mem, 1, cp_cfgjump);
+        l->node = n;
+        l->block = b->cur;
+        l->scope = b->scope;
+        l->next = b->labels;
+        b->labels = l;
+        cp_cfgstmt(b, n->a);
+    } break;
+    case CP_S_GOTO: case CP_S_GOTOPTR: {
+        if (n->kind == CP_S_GOTOPTR) cp_cfgstep(b, CP_STEP_EVAL, n->a, n);
+        if (!b->cur) b->cur = cp_cfgnew(b);
+        cp_cfgjump *j = cp_new(b->mem, 1, cp_cfgjump);
+        j->node = n;
+        j->block = b->cur;
+        j->scope = b->scope;
+        j->next = b->gotos;
+        b->gotos = j;
+        b->cur = 0;
+    } break;
+    case CP_S_BREAK: case CP_S_CONTINUE: {
+        b32 brk = n->kind == CP_S_BREAK;
+        cp_block *to = brk ? b->brk : b->cont;
+        if (!to) break;
+        cp_cfgkill(b, b->scope, brk ? b->brkscope : b->contscope, n);
+        if (!b->cur) b->cur = cp_cfgnew(b);
+        cp_cfgedge(b, b->cur, to);
+        b->cur = 0;
+    } break;
+    case CP_S_RETURN:
+        if (n->a) cp_cfgstep(b, CP_STEP_EVAL, n->a, n);
+        cp_cfgkill(b, b->scope, 0, n);
+        cp_cfgstep(b, CP_STEP_RETURN, n, n);
+        cp_cfgedge(b, b->cur, b->g->exit);
+        b->cur = 0;
+        break;
+    case CP_S_TRY:
+        cp_cfgstmt(b, n->a);
+        cp_cfgstmt(b, n->b);
+        break;
+    case CP_S_EXCEPT:
+        cp_cfgstep(b, CP_STEP_EVAL, n->a, n);
+        cp_cfgstmt(b, n->b);
+        break;
+    case CP_S_FINALLY:
+        cp_cfgstmt(b, n->b);
+        break;
+    case CP_S_NULL: case CP_S_LEAVE: case CP_S_ATTR: case CP_S_LOCALLABEL:
+    case CP_D_STATICASSERT: case CP_D_FUNC: case CP_D_EMPTY:
+        break;
+    default:  // asm, an extension not yet translated: one opaque step
+        cp_cfgstep(b, CP_STEP_EVAL, n, n);
+    }
+    b->depth--;
+}
+
+// Is frame f an ancestor of (or) g?
+static b32 cp_cfgencloses(cp_frame *f, cp_frame *g)
+{
+    for (; g; g = g->parent) {
+        if (g == f) return 1;
+    }
+    return !f;
+}
+
+static cp_cfg *cp_buildcfg1(cp_mem *mem, cp_node *func)
+{
+    cp_cfgb b = {0};
+    b.mem = mem;
+    b.g = cp_new(mem, 1, cp_cfg);
+    b.g->func = func;
+    b.g->entry = cp_cfgnew(&b);
+    b.g->exit = cp_cfgnew(&b);
+    b.cur = b.g->entry;
+    cp_cfgpushframe(&b);  // the parameters
+    cp_node *d = func->list;
+    for (cp_node *pd = d && d->type && d->type->kind == CP_T_FUNC ? d->type->params : 0; pd; pd = pd->next) {
+        cp_node *x = pd->kind == CP_D_DECL ? pd->list : 0;
+        if (x && x->text.len) {
+            cp_cfgstep(&b, CP_STEP_DECL, x, pd);
+            cp_cfgvar(&b, x);
+        }
+    }
+    cp_cfgstmt(&b, func->a);
+    if (b.cur) {
+        cp_cfgkill(&b, b.scope, 0, func);
+        cp_cfgedge(&b, b.cur, b.g->exit);
+    }
+    // gotos: leave the frames the label is not in
+    for (cp_cfgjump *j = b.gotos; j; j = j->next) {
+        for (cp_cfgjump *l = b.labels; l; l = l->next) {
+            b32 match = j->node->kind == CP_S_GOTOPTR || cp_equals(l->node->text, j->node->text);
+            if (!match) continue;
+            b.cur = cp_cfgnew(&b);
+            cp_cfgedge(&b, j->block, b.cur);
+            cp_frame *common = l->scope;
+            while (common && !cp_cfgencloses(common, j->scope)) common = common->parent;
+            cp_cfgkill(&b, j->scope, common, j->node);
+            cp_cfgedge(&b, b.cur, l->block);
+        }
+    }
+    return b.g;
+}
+
+cp_cfg *cp_buildcfg(cp_arena *a, cp_node *func)
+{
+    if (!a || !func || func->kind != CP_D_FUNC) return 0;
+    jmp_buf jb;
+    cp_mem mem = {a, &jb};
+    cp_arena save = *a;
+    if (setjmp(jb)) {
+        *a = save;
+        return 0;
+    }
+    return cp_buildcfg1(&mem, func);
+}
+
+void *cp_dataflow(cp_arena *a, cp_cfg *g, int32_t backward, ptrdiff_t size, void *ctx,
+                  cp_dfinit init, cp_dfmerge merge, cp_dftransfer transfer, cp_dfedge edge)
+{
+    if (!a || !g || size <= 0 || !init || !merge || !transfer) return 0;
+    jmp_buf jb;
+    cp_mem mem = {a, &jb};
+    cp_arena save = *a;
+    if (setjmp(jb)) {
+        *a = save;
+        return 0;
+    }
+    i32 n = g->nblocks;
+    // aligned for any type, so states of a size that is a multiple of
+    // the type's alignment can be used in place
+    char *states = cp_alloc(&mem, size * n, 1, 16);
+    char *tmp = cp_alloc(&mem, size, 1, 16);
+    char *tmp2 = cp_alloc(&mem, size, 1, 16);
+    char *tmp3 = cp_alloc(&mem, size, 1, 16);
+    i32 *queue = cp_new(&mem, n + 1, i32);
+    b32 *queued = cp_new(&mem, n, b32);
+    i32 head = 0, count = 0;
+    for (i32 i = 0; i < n; i++) {
+        init(ctx, g->blocks[i], states + size*i);
+        queue[count++] = i;
+        queued[i] = 1;
+    }
+    // states[b] is the state where the block starts (forward) or ends
+    // (backward); propagate until nothing changes
+    for (iz work = 0; count && work < (iz)n * 10000; work++) {
+        i32 bi = queue[head];
+        head = (head + 1) % (n + 1);
+        count--;
+        queued[bi] = 0;
+        cp_block *bk = g->blocks[bi];
+        cp_memcpy(tmp, states + size*bi, size);
+        transfer(ctx, bk, tmp);
+        i32 nnext = backward ? bk->npred : bk->nsucc;
+        for (i32 k = 0; k < nnext; k++) {
+            cp_block *to = backward ? bk->pred[k] : bk->succ[k];
+            cp_memcpy(tmp2, tmp, size);
+            if (edge) {
+                // the edge's own index among the predecessor's successors
+                cp_block *from = backward ? to : bk;
+                cp_block *dest = backward ? bk : to;
+                i32 si = 0;
+                while (si < from->nsucc && from->succ[si] != dest) si++;
+                if (!backward || si < from->nsucc) edge(ctx, from, backward ? si : k, tmp2);
+            }
+            char *s = states + size*to->id;
+            cp_memcpy(tmp3, s, size);
+            merge(ctx, tmp3, tmp2);
+            b32 changed = 0;
+            for (iz i = 0; i < size && !changed; i++) changed = tmp3[i] != s[i];
+            if (changed) {
+                cp_memcpy(s, tmp3, size);
+                if (!queued[to->id]) {
+                    queue[(head + count) % (n + 1)] = to->id;
+                    count++;
+                    queued[to->id] = 1;
+                }
+            }
+        }
+    }
+    return states;
 }
 
 #ifdef CPARSE_HOSTED
@@ -11544,6 +15516,247 @@ cp_unit *cp_parsefile(cp_arena *a, char const *path, int argc, char **argv)
     cp_str src = cp_readfile(0, name, a);
     if (!name.data || !src.data) return 0;
     return cp_parse(a, src, name, cfg);
+}
+
+// --- the translator main
+
+static b32 cp_hendswith(char *s, char *suffix)
+{
+    iz n = cp_cstr(s).len, m = cp_cstr(suffix).len;
+    return n >= m && cp_equals(cp_span(s + n - m, s + n), cp_cstr(suffix));
+}
+
+// Compiler options whose value is the next argument.
+static b32 cp_htakesvalue(char *o)
+{
+    static char *const opts[] = {
+        "-o", "-I", "-D", "-U", "-include", "-imacros", "-isystem", "-iquote",
+        "-idirafter", "-x", "-MF", "-MT", "-MQ", "-Xlinker", "-Xassembler",
+        "-Xpreprocessor", "--cc", "--std", "--target", "-L", "-l", "-T", "-z",
+        "-aux-info", "--param",
+    };
+    for (iz i = 0; i < cp_countof(opts); i++) {
+        if (cp_hequal(o, opts[i])) return 1;
+    }
+    return 0;
+}
+
+// Translate one file. Prints the diagnostics; false on errors.
+static b32 cp_htranslate(cp_arena *a, char *path, int argc, char **argv, cp_ext *exts,
+                         i32 nexts, b32 warn, cp_str *out, b32 *changed)
+{
+    cp_config *cfg = cp_hostconfig(a, argc, argv);
+    cp_str name = cp_hdup(a, cp_cstr(path));
+    cp_str src = name.data ? cp_readfile(0, name, a) : name;
+    if (!cfg || !name.data) {
+        fprintf(stderr, "%s: out of memory\n", path);
+        return 0;
+    }
+    if (!src.data) {
+        fprintf(stderr, "%s: cannot read file\n", path);
+        return 0;
+    }
+    cfg->exts = exts;
+    cfg->nexts = nexts;
+    cp_unit *u = cp_parse(a, src, name, cfg);
+    cp_str r = u && !u->nerrors && !u->oom ? cp_transpile(a, u) : (cp_str){0};
+    for (cp_error *e = u ? u->errors : 0; e; e = e->next) {
+        if (!e->warning || warn) fprintf(stderr, "%s\n", cp_errorstr(a, e).data);
+    }
+    if (u && u->nerrors) return 0;
+    if (!u || u->oom || !r.data) {
+        fprintf(stderr, "%s: out of memory\n", path);
+        return 0;
+    }
+    *out = r;
+    *changed = !cp_equals(r, src);
+    return 1;
+}
+
+static b32 cp_hwrite(char *path, cp_str s, char *prefix)
+{
+    FILE *f = path ? fopen(path, "wb") : stdout;
+    if (!f) return 0;
+    if (prefix) fputs(prefix, f);
+    fwrite(s.data, 1, (size_t)s.len, f);
+    b32 ok = !ferror(f);
+    if (path) ok = !fclose(f) && ok;
+    else ok = !fflush(f) && ok;
+    return ok;
+}
+
+#ifndef _WIN32
+char *mkdtemp(char *);
+#endif
+
+// Shell-quote an argument onto a command line.
+static b32 cp_hquote(cp_arena *a, cp_str *cmd, char *arg)
+{
+    b32 ok = cp_hcat(a, cmd, S(" '"));
+    for (char *c = arg; *c && ok; c++) {
+        ok = *c == '\'' ? cp_hcat(a, cmd, S("'\\''")) : cp_hcat(a, cmd, cp_span(c, c+1));
+    }
+    return ok && cp_hcat(a, cmd, S("'"));
+}
+
+static int cp_hwrap(cp_arena *a, int argc, char **argv, cp_ext *exts, i32 nexts)
+{
+#ifdef _WIN32
+    (void)a; (void)argc; (void)argv; (void)exts; (void)nexts;
+    fprintf(stderr, "%s: running a compiler is not supported on Windows\n", argv[0]);
+    return 2;
+#else
+    // the compiler's arguments, plus --cc so its macros are used
+    int n = argc - 2;
+    char **args = cp_arenanew(a, n + 2, (iz)sizeof(char *), (iz)cp_alignof(char *));
+    char **run = cp_arenanew(a, n + 1, (iz)sizeof(char *), (iz)cp_alignof(char *));
+    b32 *temp = cp_arenanew(a, n + 1, (iz)sizeof(b32), (iz)cp_alignof(b32));
+    if (!args || !run || !temp) return 2;
+    b32 warn = 0;
+    int nargs = 0;
+    for (int i = 2; i < argc; i++) {
+        if (cp_hequal(argv[i], "-Wcparse")) { warn = 1; continue; }
+        args[nargs++] = argv[i];
+    }
+    args[nargs++] = "--cc";
+    args[nargs++] = argv[1];
+    char *tmpdir = 0;
+    int status = 0;
+    cp_str cmd = {0};
+    b32 ok = cp_hquote(a, &cmd, argv[1]);
+    int nrun = 0;
+    for (int i = 2; i < argc && ok && !status; i++) {
+        char *arg = argv[i];
+        if (cp_hequal(arg, "-Wcparse")) continue;
+        run[nrun] = arg;
+        if (arg[0] != '-' && cp_hendswith(arg, ".c") && !(i > 2 && cp_htakesvalue(argv[i-1]))) {
+            cp_arena scratch = *a;
+            cp_str text = {0};
+            b32 changed = 0;
+            if (!cp_htranslate(&scratch, arg, nargs, args, exts, nexts, warn, &text, &changed)) {
+                status = 1;
+                break;
+            }
+            if (changed) {
+                // built in scratch, after the text, then kept in a
+                cp_arena *t = &scratch;
+                if (!tmpdir) {
+                    char *e = getenv("TMPDIR");
+                    cp_str d = {0};
+                    ok = cp_hcat(t, &d, cp_cstr(e && *e ? e : "/tmp")) &&
+                         cp_hcat(t, &d, S("/cparse-XXXXXX")) && cp_hcat(t, &d, S("\0"));
+                    tmpdir = ok ? mkdtemp(d.data) : 0;
+                    if (!tmpdir) {
+                        fprintf(stderr, "%s: cannot make a temporary directory\n", argv[0]);
+                        status = 2;
+                        break;
+                    }
+                }
+                // the same file name in the temporary directory, starting
+                // with #line so diagnostics and __FILE__ name the original
+                char *base = arg;
+                for (char *c = arg; *c; c++) if (*c == '/') base = c + 1;
+                cp_str path = {0}, dir = {0}, line = {0};
+                ok = cp_hcat(t, &path, cp_cstr(tmpdir)) && cp_hcat(t, &path, S("/")) &&
+                     cp_hcat(t, &path, cp_cstr(base)) && cp_hcat(t, &path, S("\0")) &&
+                     cp_hcat(t, &dir, base == arg ? S(".") : cp_span(arg, base - 1)) &&
+                     cp_hcat(t, &dir, S("\0")) && cp_hcat(t, &line, S("#line 1 \""));
+                for (char *c = arg; *c && ok; c++) {
+                    if (*c == '"' || *c == '\\') ok = cp_hcat(t, &line, S("\\"));
+                    ok = ok && cp_hcat(t, &line, cp_span(c, c+1));
+                }
+                ok = ok && cp_hcat(t, &line, S("\"\n")) && cp_hcat(t, &line, S("\0"));
+                if (!ok || !cp_hwrite(path.data, text, line.data)) {
+                    fprintf(stderr, "%s: cannot write %s\n", argv[0], ok ? path.data : "a file");
+                    status = 2;
+                    break;
+                }
+                temp[nrun] = 1;
+                cp_str keep = {0}, keepdir = {0}, keeptmp = {0};
+                ok = cp_hcat(a, &keeptmp, cp_cstr(tmpdir)) && cp_hcat(a, &keeptmp, S("\0")) &&
+                     cp_hcat(a, &keep, path) && cp_hcat(a, &keepdir, dir);
+                if (!ok) break;
+                tmpdir = keeptmp.data;
+                run[nrun] = keep.data;
+                // quoted includes are searched for next to the original
+                ok = cp_hquote(a, &cmd, "-iquote") && cp_hquote(a, &cmd, keepdir.data);
+            }
+        }
+        nrun++;
+    }
+    for (int i = 0; i < nrun && ok; i++) ok = cp_hquote(a, &cmd, run[i]);
+    ok = ok && cp_hcat(a, &cmd, S("\0"));
+    if (!status && !ok) {
+        fprintf(stderr, "%s: out of memory\n", argv[0]);
+        status = 2;
+    }
+    if (!status) {
+        fflush(stdout);
+        status = system(cmd.data) ? 1 : 0;
+    }
+    for (int i = 0; i < nrun; i++) {
+        if (temp[i]) remove(run[i]);
+    }
+    if (tmpdir) remove(tmpdir);
+    return status;
+#endif
+}
+
+int cp_transpilemain(int argc, char **argv, cp_ext *exts, int32_t nexts)
+{
+    char *prog = argc > 0 ? argv[0] : "cparse";
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s [options] file.c [-o out.c]\n"
+                        "       %s cc [compiler arguments]\n", prog, prog);
+        return 2;
+    }
+    cp_arena a = cp_newarena((ptrdiff_t)1 << 30);
+    char *mem = a.beg;
+    if (!a.beg) {
+        fprintf(stderr, "%s: out of memory\n", prog);
+        return 2;
+    }
+    if (argv[1][0] != '-' && !cp_hendswith(argv[1], ".c")) {
+        int r = cp_hwrap(&a, argc, argv, exts, nexts);
+        free(mem);
+        return r;
+    }
+    char *in = 0, *out = 0;
+    b32 warn = 0;
+    char **args = cp_arenanew(&a, argc, (iz)sizeof(char *), (iz)cp_alignof(char *));
+    int nargs = 0;
+    for (int i = 1; i < argc; i++) {
+        char *o = argv[i];
+        if (cp_hequal(o, "-o") && i+1 < argc) {
+            out = argv[++i];
+        } else if (cp_hequal(o, "-Wcparse")) {
+            warn = 1;
+        } else if (o[0] != '-' && !(i > 1 && cp_htakesvalue(argv[i-1]))) {
+            if (in) {
+                fprintf(stderr, "%s: one input file at a time\n", prog);
+                free(mem);
+                return 2;
+            }
+            in = o;
+        } else {
+            args[nargs++] = o;
+        }
+    }
+    int r = 1;
+    cp_str text = {0};
+    b32 changed = 0;
+    if (!in) {
+        fprintf(stderr, "%s: no input file\n", prog);
+        r = 2;
+    } else if (cp_htranslate(&a, in, nargs, args, exts, nexts, warn, &text, &changed)) {
+        r = 0;
+        if (!cp_hwrite(out, text, 0)) {
+            fprintf(stderr, "%s: cannot write %s\n", prog, out ? out : "output");
+            r = 1;
+        }
+    }
+    free(mem);
+    return r;
 }
 #undef cp_popen
 #undef cp_pclose

@@ -52,6 +52,11 @@ for f in msvc blocks embedded missing; do
     else note $f.c ok; fi
 done
 
+# statement-level recovery: the function survives its bad statements
+if ./cparse --cc none --dump tests/cases/recover.c 2>/dev/null | grep -q "^      cond: IDENT x" &&
+   ./cparse --cc none --roundtrip tests/cases/recover.c 2>&1 | grep -q "roundtrip ok"; then note recover.c ok
+else note recover.c "recovery"; fi
+
 # the convenience and hosted helpers, built strictly and under sanitizers
 t=$(mktemp -d "${TMPDIR:-/tmp}/cpapi.XXXXXX")
 if cc -std=c99 -pedantic -Wall -Wextra -Wno-unused-function -Werror -c -o $t/api.o tests/api.c 2>$t/err &&
@@ -79,11 +84,49 @@ fi
 rm -rf "$t"
 note "examples" "$r"
 
+# language extensions: the test program, built strictly and under
+# sanitizers, and the example translators, whose output must build and run
+t=$(mktemp -d "${TMPDIR:-/tmp}/cpext.XXXXXX")
+r=ok
+if ! cc -std=c99 -pedantic -Wall -Wextra -Wno-unused-function -Werror -c -o $t/ext.o tests/ext.c 2>$t/err ||
+   ! cc -std=c99 -g -fsanitize=address,undefined -o $t/ext tests/ext.c 2>>$t/err; then
+    r="tests/ext.c does not build: $(head -3 $t/err | tr '\n' ' ')"
+elif ! ASAN_OPTIONS=detect_leaks=0 $t/ext > $t/out.c 2>$t/err; then
+    r="tests/ext.c: $(head -3 $t/err | tr '\n' ' ')"
+elif ! cc -w -o $t/out $t/out.c 2>$t/err || ! $t/out > $t/out.txt ||
+     ! cmp -s $t/out.txt tests/cases/ext_input.expect; then
+    r="tests/cases/ext_input.c: wrong translation"
+fi
+for e in extend generics defer labels nested coroutine strswitch overload infer operators ownership; do
+    [ "$r" = ok ] || break
+    cc -std=c99 -pedantic -Wall -Wextra -Wno-unused-function -Werror -o $t/$e examples/$e.c 2>/dev/null ||
+        { r="examples/$e.c does not build"; break; }
+    { $t/$e tests/cases/ext_$e.c -o $t/$e.c 2>/dev/null && cc -w -o $t/$e.run $t/$e.c -lm &&
+      $t/$e.run > $t/$e.txt && cmp -s $t/$e.txt tests/cases/ext_$e.expect; } ||
+        r="examples/$e.c: wrong translation of tests/cases/ext_$e.c"
+done
+# an analysis that only reports: the ownership checker on code with mistakes
+if [ "$r" = ok ] && ! { ! $t/ownership tests/cases/ext_ownership_bad.c -o /dev/null 2>$t/bad.txt &&
+                        cmp -s $t/bad.txt tests/cases/ext_ownership_bad.expect; }; then
+    r="examples/ownership.c: wrong diagnostics for tests/cases/ext_ownership_bad.c"
+fi
+# as a compiler: make CC="extend cc"
+if [ "$r" = ok ] && ! { $t/extend cc -w -o $t/wrapped tests/cases/ext_extend.c &&
+                        $t/wrapped | cmp -s - tests/cases/ext_extend.expect; }; then
+    r="examples/extend.c as a compiler"
+fi
+rm -rf "$t"
+note "language extensions" "$r"
+
 # symbol uses and call graph: against the hand-checked expected output
 r=$(for n in g h k m arr ptr s fp callee helper use; do ./cparse --cc none --xref $n tests/cases/symbols.c 2>/dev/null; done
     ./cparse --cc none --callgraph tests/cases/symbols.c 2>/dev/null)
 [ "$(printf '%s\n' "$r" | sed 's|tests/cases/symbols.c:||')" = "$(cat tests/cases/symbols.expect)" ] &&
     note "symbols.c vs expected" ok || note "symbols.c vs expected" differs
+
+# semantic warnings: against the expected list
+[ "$(./cparse --cc none tests/cases/warnings.c 2>&1 | grep 'warning:' | sed 's|^tests/cases/||')" = \
+  "$(cat tests/cases/warnings.expect)" ] && note "warnings.c vs expected" ok || note "warnings.c vs expected" differs
 
 # preprocessor: same token stream as gcc -E
 a=$(gcc -E -P tests/cases/pp.c 2>/dev/null | tr -d ' \t\n')

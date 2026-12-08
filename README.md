@@ -104,6 +104,73 @@ declaration.
 
 `examples/` has a few small programs that use it.
 
+## Extending C
+
+You can add your own syntax to C and have cparse translate it back to
+plain C, or check code in ways the compiler doesn't. An extension is a
+pattern plus either a template or a function:
+
+```c
+static cp_ext exts[] = {
+    {CP_X_STMT, "unless ($expr) $stmt", "if (!($1)) $2"},
+    {CP_X_STMT, "swap($expr, $expr);", "{ $t1 t$# = $1; $1 = $2; $2 = t$#; }"},
+    {CP_X_EXPR, "$expr |> $expr", "$2($1)"},
+};
+
+int main(int argc, char **argv)
+{
+    return cp_transpilemain(argc, argv, exts, 3);
+}
+```
+
+That is a complete translator. Run it on a file, or put it in front of
+the compiler in an existing build:
+
+    ./mytool file.c -o out.c
+    make CC="./mytool cc"
+
+Extensions are parsed along with the rest of the code, so what they
+capture has types and resolved names: `$t1` above is the type of the first
+expression, and `$#` makes the temporary's name unique. The output is the
+original file with only the extensions replaced. Includes, macros and
+comments are left alone, and `#line` keeps compiler errors pointing at
+your source.
+
+None of the features below are built in. They come from a few general
+parts:
+
+- Patterns can be statements, expressions, infix and postfix operators,
+  declarations, types, or annotations like `char *own p`. They can have
+  optional, repeated and alternative parts, and start with any token.
+- Translation edits the original text and runs in passes, so one
+  extension can expand into another, or wait until types it depends on
+  are known.
+- A pass can visit every node of the typed tree, which is enough to give
+  plain C new meaning (`a + b` on structs).
+- Each function has a control flow graph, with the points where every
+  variable's lifetime ends, and a dataflow solver to go with it.
+
+The examples in `examples/` are translators for:
+
+- generic functions, with the types inferred from the arguments
+  (`generics.c`)
+- function overloading (`overload.c`)
+- operators and methods for structs: `a + b`, `v.length()`
+  (`operators.c`)
+- type inference: `let n = strlen(s);` and inferred return types
+  (`infer.c`)
+- an ownership checker that finds leaks, double frees and uses after
+  free (`ownership.c`)
+- `defer` (`defer.c`)
+- nested functions that use the enclosing function's variables
+  (`nested.c`)
+- coroutines that `yield` values (`coroutine.c`)
+- labelled `break rows;` and `continue rows;` (`labels.c`)
+- `switch` on strings (`strswitch.c`)
+- a few statements made from templates (`extend.c`)
+
+The details are under "Extensions" and "Control flow" in `cparse.h`.
+
 ## Testing
 
 Wherever possible, cparse is checked against a real compiler: gcc, clang,

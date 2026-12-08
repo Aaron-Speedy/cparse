@@ -1,0 +1,7 @@
+tests/cases/ext_ownership_bad.c:12:15: error: buf may still own memory here, which leaks
+tests/cases/ext_ownership_bad.c:21:10: error: p may be freed twice
+tests/cases/ext_ownership_bad.c:29:12: error: p may be used after it was freed or given away
+tests/cases/ext_ownership_bad.c:36:12: error: p may be used after it was freed or given away
+tests/cases/ext_ownership_bad.c:42:5: error: p is assigned while it may own memory, which leaks
+tests/cases/ext_ownership_bad.c:47:1: error: p may still own memory here, which leaks
+tests/cases/ext_ownership_bad.c:52:1: error: s may still own memory here, which leaks

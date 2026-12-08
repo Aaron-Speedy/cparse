@@ -74,3 +74,6 @@ int attr_sizes(void) {
 void an_exit [[noreturn]] (int);
 void (*an_fp [[maybe_unused]])(void);
 struct an_s { int m [[maybe_unused]]; };
+// typeof_unqual of an array: its elements lose their qualifiers too
+typedef const volatile int cv2x3[2][3];
+_Static_assert(__builtin_types_compatible_p(typeof_unqual(cv2x3) *, int (*)[2][3]), "unqual array");

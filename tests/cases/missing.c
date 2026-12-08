@@ -51,3 +51,37 @@ API_B known_t ann1(void);
 API_C const known_t *ann2;
 API_D __attribute__((unused)) static int ann3;
 typedef API_E unsigned ann4;
+
+/* an annotation between type keywords, in a cast */
+long more_cast(int v) { return (unsigned FAR long)v; }
+
+/* loop macros from a missing header: "name(args) statement" */
+struct lnode { struct lnode *next; int v; };
+int loops1(struct lnode *head)
+{
+    struct lnode *it;
+    int n = 0;
+    list_for_each_entry(it, head, next) {
+        if (it->v > 3)
+            n++;
+    }
+    for_each_cpu(cpu, mask)
+        n += per_cpu(x, cpu);
+    list_for_each_entry(it, head, next)
+        n--;
+    return n;
+}
+
+/* more missing-header guesses: unknown types in prototypes, annotations
+ * after parameter names, string macros, leading annotations before an
+ * unknown type, block macros */
+static gint mh_cb(GtkWidget *, GdkEventButton *, gpointer);
+static int mh_f2(tvbuff_t *tvb, packet_info *pinfo _U_, proto_tree *tree);
+void mh_g(unsigned long long v) { printf("x %" PRIu64 " y\n", v); printf("v" VERSION "\n"); }
+static SQLITE_NOINLINE i64 mh_mem(Mem *pMem){ return 0; }
+int mh_h(void) { zend_try { mh_g(1); } zend_end_try(); return 0; }
+
+/* type macros with arguments from a missing header */
+static int tm_f(STACK_OF(CONF_VALUE) *vals, int n);
+static int tm_g(STACK_OF(X509) *, int);
+int tm_h(void *p) { STACK_OF(X509) *chain = (STACK_OF(X509) *)p; return chain != 0; }
